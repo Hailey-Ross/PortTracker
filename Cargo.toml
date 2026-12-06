@@ -1,0 +1,37 @@
+[package]
+name = "port-tracker"
+version = "0.1.0"
+edition = "2021"
+description = "Keeps local copies of GitHub repositories up to date, with a small Windows widget"
+license = "MIT"
+repository = "https://github.com/Hailey-Ross/PortTracker"
+build = "build.rs"
+
+[[bin]]
+name = "PortTracker"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+ureq = { version = "2", features = ["json"] }
+rfd = "0.15"
+tray-icon = "0.19"
+raw-window-handle = "0.6"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

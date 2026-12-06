@@ -1,0 +1,65 @@
+name: build
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        env:
+          PT_COMMIT: ${{ github.sha }}
+          PT_CHANNEL: ${{ github.ref_name == 'main' && 'stable' || 'dev' }}
+        run: cargo build --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PortTracker
+          path: target/release/PortTracker.exe
+
+      - name: Release
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          $sha = '${{ github.sha }}'
+          $short = $sha.Substring(0, 7)
+          $subject = git log -1 --pretty=%s
+          if ('${{ github.ref_name }}' -eq 'main') {
+            $tag = "v$version"; $title = "Port Tracker $version"; $pre = $false
+          } else {
+            $tag = 'dev'; $title = "Port Tracker dev $version ($short)"; $pre = $true
+          }
+          $notes = "Version: $version`nCommit: $sha`n`n$subject"
+          git tag -f $tag $sha
+          git push -f origin "refs/tags/$tag"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag target/release/PortTracker.exe --clobber
+            gh release edit $tag --title $title --notes $notes --prerelease=$($pre.ToString().ToLower())
+          } elseif ($pre) {
+            gh release create $tag target/release/PortTracker.exe --title $title --notes $notes --prerelease
+          } else {
+            gh release create $tag target/release/PortTracker.exe --title $title --notes $notes --latest
+          }
