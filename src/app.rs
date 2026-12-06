@@ -361,14 +361,8 @@ impl eframe::App for App {
         let needs_folder = self.settings.clones_dir.is_none();
 
         egui::TopBottomPanel::top("head").frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(14, 10))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                radar(ui, busy, running);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new("Port Tracker").size(17.0).strong());
-                    ui.label(RichText::new(format!("{} repositories followed", self.repos.len())).size(11.0).color(MUTED));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                {
                     let gear = if self.view == View::Settings { "Done" } else { "Settings" };
                     if !needs_folder && ui.button(gear).clicked() {
                         self.view = if self.view == View::Settings { View::Main } else { View::Settings };
@@ -385,12 +379,20 @@ impl eframe::App for App {
                             self.check_now();
                         }
                     }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    radar(ui, busy, running);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add(egui::Label::new(RichText::new("Port Tracker").size(17.0).strong()).truncate());
+                        ui.add(egui::Label::new(RichText::new(format!("{} repositories followed", self.repos.len())).size(11.0).color(MUTED)).truncate());
+                    });
                 });
             });
         });
 
         egui::TopBottomPanel::bottom("foot").frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(14, 6))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let text = if sup.pid.is_some() {
                     "Watcher running".to_owned()
                 } else if sup.adopted {
@@ -400,8 +402,7 @@ impl eframe::App for App {
                 } else {
                     "Starting the watcher...".to_owned()
                 };
-                ui.label(RichText::new(text).size(11.0).color(MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                {
                     ui.label(RichText::new(format!("v{}", update::VERSION)).size(11.0).color(MUTED));
                     if ui.small_button("Log").on_hover_text("Open the watcher's log").clicked() {
                         system::open_file(&self.dir.join("watch.log"));
@@ -409,6 +410,9 @@ impl eframe::App for App {
                     if sup.pid.is_some() && ui.small_button("Restart").on_hover_text("Stop the watcher and start it again").clicked() {
                         self.sup.restart();
                     }
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).size(11.0).color(MUTED)).truncate());
                 });
             });
         });
@@ -510,7 +514,7 @@ impl App {
             banner(ui, AMBER, |ui| {
                 ui.label(RichText::new("Sign in to GitHub").strong());
                 ui.label(RichText::new("Checks are slower and limited without it. Run  gh auth login  in a terminal (GitHub CLI), or add a token in Settings.").size(12.0));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.hyperlink_to("Get the GitHub CLI", "https://cli.github.com/");
                     if ui.small_button("Add a token").clicked() {
                         self.view = View::Settings;
@@ -527,7 +531,7 @@ impl App {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                 let pulse = if busy { 0.6 + 0.4 * ((ui.input(|i| i.time) * 4.0).sin() as f32).abs() } else { 1.0 };
                 ui.painter().circle_filled(rect.center(), 4.5, color.gamma_multiply(pulse));
-                ui.label(RichText::new(title).size(15.0).strong());
+                ui.add(egui::Label::new(RichText::new(title).size(15.0).strong()).wrap());
             });
             if let Some(s) = st.filter(|_| busy) {
                 let f = if s.total > 0 { s.done as f32 / s.total as f32 } else { 0.0 };
@@ -565,7 +569,7 @@ impl App {
         card(ui, |ui| {
             ui.label(RichText::new("Add a repository").size(13.0).strong());
             ui.horizontal(|ui| {
-                let w = ui.available_width() - 62.0;
+                let w = (ui.available_width() - 62.0).max(60.0);
                 let r = ui.add(egui::TextEdit::singleline(&mut self.add_text).hint_text("owner/repo or a GitHub link").desired_width(w));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if r.changed() {
@@ -581,19 +585,22 @@ impl App {
             }
             let mut clear = Vec::new();
             for p in &self.pending {
-                ui.horizontal(|ui| match self.results.get(&p.id) {
-                    Some(r) => {
-                        badge(ui, if r.ok { "done" } else { "failed" }, if r.ok { GREEN } else { RED });
-                        ui.label(RichText::new(format!("{}: {}", p.label, r.text)).size(12.0));
-                        if ui.small_button("x").on_hover_text("Clear").clicked() {
-                            clear.push(p.id.clone());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    let res = self.results.get(&p.id);
+                    if res.is_some() && ui.small_button("x").on_hover_text("Clear").clicked() {
+                        clear.push(p.id.clone());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| match res {
+                        Some(r) => {
+                            badge(ui, if r.ok { "done" } else { "failed" }, if r.ok { GREEN } else { RED });
+                            ui.add(egui::Label::new(RichText::new(format!("{}: {}", p.label, r.text)).size(12.0)).wrap());
                         }
-                    }
-                    None => {
-                        ui.add(egui::Spinner::new().size(12.0).color(BLUE));
-                        let when = if running && phase == "waiting" { "starting" } else { "after the pass under way" };
-                        ui.label(RichText::new(format!("{} ({when})", p.label)).size(12.0).color(MUTED));
-                    }
+                        None => {
+                            ui.add(egui::Spinner::new().size(12.0).color(BLUE));
+                            let when = if running && phase == "waiting" { "starting" } else { "after the pass under way" };
+                            ui.add(egui::Label::new(RichText::new(format!("{} ({when})", p.label)).size(12.0).color(MUTED)).wrap());
+                        }
+                    });
                 });
             }
             self.pending.retain(|p| !clear.contains(&p.id));
@@ -688,7 +695,7 @@ impl App {
                 "token" => ("Using the token saved here", GREEN),
                 _ => ("Not signed in: checks are slower and limited", AMBER),
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 dot(ui, color);
                 ui.label(RichText::new(text).size(12.0));
             });
@@ -696,8 +703,8 @@ impl App {
             ui.hyperlink_to("Get the GitHub CLI", "https://cli.github.com/");
             ui.add_space(6.0);
             ui.label(RichText::new("Or use a personal access token").size(12.0).strong());
-            ui.horizontal(|ui| {
-                let w = ui.available_width() - 130.0;
+            ui.horizontal_wrapped(|ui| {
+                let w = (ui.available_width() - 130.0).max(120.0);
                 ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).hint_text(if self.settings.token.is_empty() { "paste a token" } else { "a token is saved" }).desired_width(w));
                 if ui.add_enabled(!self.token_input.trim().is_empty(), egui::Button::new("Save")).clicked() {
                     self.settings.token = self.token_input.trim().to_owned();
@@ -732,7 +739,7 @@ impl App {
         ui.add_space(4.0);
         card(ui, |ui| {
             ui.label(RichText::new("Updates").size(13.0).strong());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut ch = self.settings.channel.clone();
                 ui.radio_value(&mut ch, "stable".to_owned(), "Stable");
                 ui.radio_value(&mut ch, "dev".to_owned(), "Dev (bleeding edge)");
@@ -751,7 +758,7 @@ impl App {
                 UpdateState::Downloading(_) => "Downloading the update...".to_owned(),
                 UpdateState::Failed(e) => format!("Could not check: {e}"),
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(line).size(12.0).color(MUTED));
                 if ui.small_button("Check now").clicked() {
                     self.upd.dismissed = None;
@@ -765,7 +772,7 @@ impl App {
         ui.add_space(4.0);
         card(ui, |ui| {
             ui.label(RichText::new("Behavior").size(13.0).strong());
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Check every").size(12.0));
                 let mut m = self.settings.interval_min;
                 ui.add(egui::Slider::new(&mut m, 5..=60).suffix(" min"));
@@ -786,7 +793,7 @@ impl App {
                 self.settings.notify = notify;
                 self.save_settings();
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Closing the window").size(12.0));
                 let mut c = self.settings.close_action.clone();
                 egui::ComboBox::from_id_salt("close")
@@ -824,32 +831,32 @@ impl App {
             let color = kind_color(e.kind);
             egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 16.0), Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(2), color);
-                    ui.label(RichText::new(clock(e.at)).size(11.0).color(MUTED).monospace());
-                    ui.add(egui::Label::new(RichText::new(&e.title).size(13.0).strong()).truncate());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     if e.kind == Kind::Commits {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(m) = e.marked.filter(|m| *m > 0) {
-                                badge(ui, &format!("{m} watched"), GREEN);
-                            }
-                            badge(ui, &format!("{} new", e.commits), BLUE);
-                        });
+                        if let Some(m) = e.marked.filter(|m| *m > 0) {
+                            badge(ui, &format!("{m} watched"), GREEN);
+                        }
+                        badge(ui, &format!("{} new", e.commits), BLUE);
                     }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 16.0), Sense::hover());
+                        ui.painter().rect_filled(rect, CornerRadius::same(2), color);
+                        ui.label(RichText::new(clock(e.at)).size(11.0).color(MUTED).monospace());
+                        ui.add(egui::Label::new(RichText::new(&e.title).size(13.0).strong()).wrap());
+                    });
                 });
                 if !e.detail.is_empty() && e.kind != Kind::Commits {
-                    ui.add(egui::Label::new(RichText::new(&e.detail).size(12.0).color(MUTED)).truncate());
+                    ui.add(egui::Label::new(RichText::new(&e.detail).size(12.0).color(MUTED)).wrap());
                 }
                 if e.kind == Kind::Commits && !e.lines.is_empty() {
                     let head = if e.detail.is_empty() { format!("{} commits", e.lines.len()) } else { e.detail.clone() };
                     egui::CollapsingHeader::new(RichText::new(head).size(11.0).color(MUTED)).id_salt(("ev", i, e.at.timestamp())).show(ui, |ui| {
                         for l in &e.lines {
                             let (sha, msg) = l.split_once(' ').unwrap_or((l, ""));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(sha).size(11.0).monospace().color(AMBER));
-                                ui.label(RichText::new(msg).size(12.0));
-                            });
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(sha, 0.0, egui::TextFormat { font_id: egui::FontId::monospace(11.0), color: AMBER, ..Default::default() });
+                            job.append(msg, 6.0, egui::TextFormat { font_id: egui::FontId::proportional(12.0), color: TEXT, ..Default::default() });
+                            ui.add(egui::Label::new(job).wrap());
                         }
                     });
                 }
@@ -897,20 +904,22 @@ impl App {
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let head = ui.horizontal(|ui| {
-                        dot(ui, color);
-                        ui.add(egui::Label::new(RichText::new(&r.key).size(13.0)).truncate());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            match last.get(&id) {
-                                Some(t) => ui.label(RichText::new(ago(*t)).size(11.0).color(MUTED)),
-                                None => ui.label(RichText::new("quiet").size(11.0).color(MUTED)),
-                            };
+                    let head = ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        match last.get(&id) {
+                            Some(t) => ui.label(RichText::new(ago(*t)).size(11.0).color(MUTED)),
+                            None => ui.label(RichText::new("quiet").size(11.0).color(MUTED)),
+                        };
+                        if ui.available_width() > 200.0 {
                             if let Some(h) = self.heads.get(&id) {
                                 ui.label(RichText::new(&h[..h.len().min(7)]).size(11.0).monospace().color(AMBER));
                             }
-                            if let Some(t) = tag {
-                                badge(ui, t, color);
-                            }
+                        }
+                        if let Some(t) = tag {
+                            badge(ui, t, color);
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                            dot(ui, color);
+                            ui.add(egui::Label::new(RichText::new(&r.key).size(13.0)).wrap());
                         });
                     });
                     if open {
@@ -963,7 +972,7 @@ impl App {
     fn editor(&mut self, ui: &mut egui::Ui, r: &Repo) {
         ui.add_space(4.0);
         ui.separator();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.small_button("Open on GitHub").clicked() {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(&r.url));
             }
@@ -976,19 +985,19 @@ impl App {
                 self.request(op, &r.key, json!({}), format!("{pause} {}", r.key));
             }
         });
-        ui.label(RichText::new(format!("Copy: {}", r.clone)).size(11.0).color(MUTED));
-        ui.horizontal(|ui| {
+        ui.add(egui::Label::new(RichText::new(format!("Copy: {}", r.clone)).size(11.0).color(MUTED)).wrap());
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Branch").size(12.0));
-            let w = ui.available_width() - 70.0;
+            let w = (ui.available_width() - 70.0).max(100.0);
             ui.add(egui::TextEdit::singleline(&mut self.edit_branch).desired_width(w));
             let b = self.edit_branch.trim().to_owned();
             if ui.add_enabled(!b.is_empty() && b != r.branch, egui::Button::new("Follow")).clicked() {
                 self.request("branch", &r.key, json!({ "branch": b }), format!("Follow '{b}' on {}", r.key));
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Watched paths").size(12.0)).on_hover_text("Commits that touch these folders or files get a highlight. Separate them with commas, like src, docs/readme.md");
-            let w = ui.available_width() - 60.0;
+            let w = (ui.available_width() - 60.0).max(100.0);
             ui.add(egui::TextEdit::singleline(&mut self.edit_paths).hint_text("src, assets").desired_width(w));
             let paths: Vec<String> = self.edit_paths.split(',').map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).collect();
             if ui.add_enabled(paths != r.paths, egui::Button::new("Save")).clicked() {
@@ -999,7 +1008,7 @@ impl App {
             banner(ui, RED, |ui| {
                 ui.label(RichText::new(format!("Stop following {}?", r.key)).strong());
                 ui.checkbox(&mut self.remove_delete, "Also delete the copy on this PC");
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let label = if self.remove_delete { "Stop following and delete" } else { "Stop following" };
                     if ui.button(RichText::new(label).color(RED)).clicked() {
                         self.request("remove", &r.key, json!({ "delete": self.remove_delete }), format!("Stop following {}", r.key));
