@@ -40,6 +40,7 @@ pub fn style(ctx: &egui::Context) {
     ctx.style_mut(|s| {
         s.spacing.item_spacing = Vec2::new(8.0, 6.0);
         s.spacing.button_padding = Vec2::new(10.0, 4.0);
+        s.interaction.selectable_labels = false;
     });
 }
 
@@ -135,4 +136,56 @@ pub fn radar(ui: &mut egui::Ui, busy: bool, ok: bool) {
     }
     p.line_segment([c, c + Vec2::angled(a) * (r - 1.0)], Stroke::new(1.5_f32, col));
     p.circle_filled(c + Vec2::new(5.0, 4.0), 2.0, AMBER);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row_clicks(button: egui::PointerButton) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        style(&ctx);
+        let mut name_pos = egui::Pos2::ZERO;
+        let mut hit = (false, false);
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, name_pos: &mut egui::Pos2, hit: &mut (bool, bool)| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let framed = egui::Frame::new().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let head = ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            ui.label("quiet");
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                                dot(ui, GREEN);
+                                let r = ui.add(egui::Label::new(RichText::new("someone/a-repository").size(13.0)).wrap());
+                                *name_pos = r.rect.center();
+                            });
+                        });
+                        head.response
+                    });
+                    let resp = framed.inner.interact(Sense::click());
+                    hit.0 |= resp.clicked();
+                    hit.1 |= resp.secondary_clicked();
+                });
+            });
+        };
+        frame(&ctx, vec![], &mut name_pos, &mut hit);
+        let p = name_pos;
+        let press = |pressed| egui::Event::PointerButton { pos: p, button, pressed, modifiers: Default::default() };
+        frame(&ctx, vec![egui::Event::PointerMoved(p)], &mut name_pos, &mut hit);
+        frame(&ctx, vec![press(true)], &mut name_pos, &mut hit);
+        frame(&ctx, vec![press(false)], &mut name_pos, &mut hit);
+        frame(&ctx, vec![], &mut name_pos, &mut hit);
+        hit
+    }
+
+    #[test]
+    fn clicks_on_a_repository_name_reach_the_row() {
+        assert!(row_clicks(egui::PointerButton::Primary).0, "left click on the name did not reach the row");
+        assert!(row_clicks(egui::PointerButton::Secondary).1, "right click on the name did not reach the row");
+    }
 }
