@@ -25,6 +25,8 @@ It needs Windows 10 or 11 and [Git for Windows](https://git-scm.com/download/win
   [GitHub CLI](https://cli.github.com/), or paste a personal access token in Settings (the steps are shown there).
 - **Per repository** (click it, or right-click): pause it, follow another branch, highlight commits that touch
   certain paths, or stop following it (and optionally delete the copy).
+- **Renamed or moved repositories** are followed under their new owner and name, with their history kept. The
+  copy's folder stays where it is.
 
 ## Updates
 

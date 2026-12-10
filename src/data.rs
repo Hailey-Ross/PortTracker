@@ -81,6 +81,15 @@ pub struct Repo {
     pub gone: Option<String>,
     #[serde(default)]
     pub dmca: Option<String>,
+    #[serde(default)]
+    pub renamed_from: Vec<Renamed>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Renamed {
+    pub name: String,
+    #[serde(default)]
+    pub until: String,
 }
 
 impl Repo {
@@ -186,6 +195,7 @@ pub enum Kind {
     Gone,
     Dmca,
     Back,
+    Renamed,
     Error,
 }
 
@@ -270,6 +280,13 @@ pub fn parse_event(at: DateTime<Local>, msg: &str) -> Option<Event> {
             let name = first_word(r);
             return Some(ev(at, Kind::Dmca, name, format!("{name} was taken down (DMCA)")));
         }
+        if let Some(r) = body.strip_prefix("RENAMED: ") {
+            let (old, rest) = r.split_once(" -> ")?;
+            let new = first_word(rest);
+            let mut e = ev(at, Kind::Renamed, new, format!("{old} is now {new}"));
+            e.detail = "renamed on GitHub".to_owned();
+            return Some(e);
+        }
         if let Some(r) = body.strip_prefix("BACK: ") {
             let name = first_word(r);
             return Some(ev(at, Kind::Back, name, format!("{name} is back on GitHub")));
@@ -308,6 +325,35 @@ pub fn parse_event(at: DateTime<Local>, msg: &str) -> Option<Event> {
         return Some(ev(at, Kind::Change, name, format!("{name}: {}", r.trim_start_matches(name).trim())));
     }
     None
+}
+
+pub fn apply_renames(events: &mut [Event], repos: &[Repo]) {
+    let mut moves: Vec<(DateTime<Local>, String, String)> = Vec::new();
+    for r in repos {
+        for x in &r.renamed_from {
+            let at = parse_time(&x.until).map(|t| t.with_timezone(&Local)).unwrap_or_else(Local::now);
+            moves.push((at, x.name.to_lowercase(), r.key.clone()));
+        }
+    }
+    if moves.is_empty() {
+        return;
+    }
+    moves.sort_by_key(|m| m.0);
+    for e in events.iter_mut() {
+        if e.repo.is_empty() || e.kind == Kind::Renamed {
+            continue;
+        }
+        let mut name = e.repo.clone();
+        for (at, old, new) in &moves {
+            if e.at <= *at && name.to_lowercase() == *old {
+                name = new.clone();
+            }
+        }
+        if name != e.repo {
+            e.title = e.title.replace(&e.repo, &name);
+            e.repo = name;
+        }
+    }
 }
 
 pub fn normalize_repo(input: &str) -> Result<String, &'static str> {
@@ -356,6 +402,34 @@ mod tests {
         assert!(c.kind == Kind::Clone && c.repo == "someone/port");
         let r = parse_event(at, "removed: someone/port (no longer followed; the copy was kept)").unwrap();
         assert!(r.kind == Kind::Change && r.detail.starts_with("no longer"));
+    }
+
+    #[test]
+    fn renames_move_older_events_to_the_new_name() {
+        let t = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Local);
+        let r = parse_event(t("2026-12-06T19:10:00-07:00"), "=== RENAMED: old-owner/port -> new-owner/port on GitHub; the copy at C:\\x\\port stays where it is ===").unwrap();
+        assert!(r.kind == Kind::Renamed && r.repo == "new-owner/port" && r.title == "old-owner/port is now new-owner/port");
+        let mut events = vec![
+            parse_event(t("2026-12-05T10:00:00-07:00"), "=== old-owner/port: ab2b8f9 -> e59395b, 3 new commit(s) ===").unwrap(),
+            parse_event(t("2026-12-04T10:00:00-07:00"), "=== NEW CLONE: old-owner/port (added) into C:\\x\\port, branch main ===").unwrap(),
+            parse_event(t("2026-12-07T10:00:00-07:00"), "=== old-owner/port: e59395b -> 1111111, 1 new commit(s) ===").unwrap(),
+            parse_event(t("2026-12-05T11:00:00-07:00"), "=== other/port: ab2b8f9 -> e59395b, 2 new commit(s) ===").unwrap(),
+            r,
+        ];
+        let repos: Vec<Repo> = serde_json::from_str(
+            r#"[{"key":"new-owner/port","url":"https://github.com/new-owner/port","renamed_from":[{"name":"Old-Owner/port","until":"2026-12-06T19:10:00-07:00"}]},
+                {"key":"other/port","url":"https://github.com/other/port"}]"#,
+        )
+        .unwrap();
+        apply_renames(&mut events, &repos);
+        assert_eq!(events[0].repo, "new-owner/port");
+        assert_eq!(events[0].title, "new-owner/port");
+        assert_eq!(events[1].title, "Copied new-owner/port");
+        assert_eq!(events[2].repo, "old-owner/port");
+        assert_eq!(events[3].repo, "other/port");
+        assert_eq!(events[4].title, "old-owner/port is now new-owner/port");
+        apply_renames(&mut events, &repos);
+        assert_eq!(events[0].repo, "new-owner/port");
     }
 
     #[test]

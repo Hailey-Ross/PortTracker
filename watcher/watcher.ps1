@@ -136,18 +136,65 @@ function Get-RemoteHeads($Repos) {
         $chunk = @($ask[$i..([Math]::Min($i + 50, $ask.Count) - 1)])
         $parts = for ($j = 0; $j -lt $chunk.Count; $j++) {
             $owner, $name = ([string]$chunk[$j].key) -split '/', 2
-            'r{0}: repository(owner: "{1}", name: "{2}") {{ defaultBranchRef {{ name }} ref(qualifiedName: "refs/heads/{3}") {{ target {{ oid }} }} }}' -f $j, $owner, $name, $chunk[$j].branch
+            'r{0}: repository(owner: "{1}", name: "{2}") {{ nameWithOwner defaultBranchRef {{ name }} ref(qualifiedName: "refs/heads/{3}") {{ target {{ oid }} }} }}' -f $j, $owner, $name, $chunk[$j].branch
         }
         try { $data = (Invoke-GitHub 'POST' '/graphql' @{ query = "query { $($parts -join ' ') }" }).data } catch { continue }
         if (-not $data) { continue }
         for ($j = 0; $j -lt $chunk.Count; $j++) {
             $x = $data."r$j"
-            if ($x -and $x.defaultBranchRef -and $x.ref -and $x.ref.target.oid) {
-                $heads[(Get-Key $chunk[$j])] = [pscustomobject]@{ Default = [string]$x.defaultBranchRef.name; Oid = [string]$x.ref.target.oid }
-            }
+            if (-not $x) { continue }
+            $oid = if ($x.ref -and $x.ref.target.oid) { [string]$x.ref.target.oid } else { '' }
+            $default = if ($x.defaultBranchRef) { [string]$x.defaultBranchRef.name } else { '' }
+            $heads[(Get-Key $chunk[$j])] = [pscustomobject]@{ Default = $default; Oid = $oid; Name = [string]$x.nameWithOwner }
         }
     }
     return $heads
+}
+
+function Rename-Repo($R, [string]$NewFull, $All, $State) {
+    $old = [string]$R.key
+    if (-not $NewFull -or $NewFull -cnotmatch '^[\w.-]+/[\w.-]+$' -or $NewFull -ceq $old) { return $false }
+    $oldKey = $old.ToLower(); $newKey = $NewFull.ToLower()
+    if ($newKey -ne $oldKey -and ($All | Where-Object { $_ -ne $R -and (Get-Key $_) -eq $newKey })) {
+        Write-Log "    ${old}: GitHub now calls it $NewFull, which is followed already; left as it is"
+        return $false
+    }
+    $oldUrl = [string]$R.url
+    $R.key = $NewFull
+    $R.url = "https://github.com/$NewFull"
+    $was = @(@(Get-Prop $R 'renamed_from') | Where-Object { $_ -and $_.name -ne $NewFull })
+    Set-Prop $R 'renamed_from' @($was + [pscustomobject]@{ name = $old; until = (Get-Date -Format 'yyyy-MM-ddTHH:mm:sszzz') })
+    if ($R.clone -and (Test-Path (Join-Path $R.clone '.git'))) {
+        $origin = [string](git -C $R.clone remote get-url origin 2>$null)
+        $plain = $origin.Trim().TrimEnd('/') -replace '\.git$', ''
+        if ($plain -ieq $oldUrl.TrimEnd('/') -or $plain -ieq "https://github.com/$old") { git -C $R.clone remote set-url origin $R.url 2>$null }
+    }
+    if ($newKey -ne $oldKey -and $State.ContainsKey($oldKey)) { $State[$newKey] = $State[$oldKey]; $State.Remove($oldKey); Save-State $State }
+    Save-Repos $All
+    Write-Log "=== RENAMED: $old -> $NewFull on GitHub; the copy at $($R.clone) stays where it is ==="
+    return $true
+}
+
+function Find-Renames($All, $Heads, $State, [bool]$Hourly) {
+    $moved = $false
+    if ($script:Token) {
+        foreach ($r in @($All)) {
+            $h = $Heads[(Get-Key $r)]
+            if ($h -and $h.Name -and (Rename-Repo $r $h.Name $All $State)) { $Heads[(Get-Key $r)] = $h; $moved = $true }
+        }
+        return $moved
+    }
+    if (-not $Hourly) { return $false }
+    $list = @($All | Where-Object { -not (Get-Prop $_ 'gone') -and -not (Get-Prop $_ 'dmca') -and -not (Get-Prop $_ 'paused') })
+    if (-not $list.Count) { return $false }
+    for ($n = 0; $n -lt [Math]::Min(10, $list.Count); $n++) {
+        $script:RenameAt = ([int]$script:RenameAt + 1) % $list.Count
+        $r = $list[$script:RenameAt]
+        $m = Get-RepoMeta (Get-Key $r)
+        if ($m.code -eq 403 -or $m.code -eq 429) { break }
+        if ($m.ok -and $m.meta.full_name -and (Rename-Repo $r ([string]$m.meta.full_name) $All $State)) { $moved = $true }
+    }
+    return $moved
 }
 
 function Set-Result([string]$Id, [bool]$Ok, [string]$Text) {
@@ -315,6 +362,7 @@ function Test-Repos {
     $heads = Get-RemoteHeads $all
     $hourly = -not $script:HeldCheckedAt -or ((Get-Date) - $script:HeldCheckedAt).TotalMinutes -ge 60
     if ($hourly) { $script:HeldCheckedAt = Get-Date }
+    [void](Find-Renames $all $heads $state $hourly)
     $i = 0
     foreach ($r in $all) {
         $i++
@@ -326,7 +374,7 @@ function Test-Repos {
         if (($gone -or $dmca) -and -not $hourly) { continue }
         if (-not (Test-Path $r.clone)) { Write-Log "ERROR $($r.key): no copy at $($r.clone) (skipped)"; continue }
         $h = $heads[$key]
-        if ($h -and $h.Default -eq $r.branch -and $state[$key] -eq $h.Oid -and (git -C $r.clone rev-parse HEAD 2>$null) -eq $h.Oid) { continue }
+        if ($h -and $h.Oid -and $h.Default -eq $r.branch -and $state[$key] -eq $h.Oid -and (git -C $r.clone rev-parse HEAD 2>$null) -eq $h.Oid) { continue }
         $out = git ls-remote --symref $r.url HEAD "refs/heads/$($r.branch)" 2>&1
         $ok = $LASTEXITCODE -eq 0
         $text = ($out | Out-String)
@@ -339,6 +387,7 @@ function Test-Repos {
             $notFound = $text -match 'Repository not found|repository .* not found|could not read Username'
             if ($notFound) {
                 $m = Get-RepoMeta $key
+                if ($m.ok -and -not $m.meta.private -and (Rename-Repo $r ([string]$m.meta.full_name) $all $state)) { continue }
                 if ($m.ok -and -not $m.meta.private) { Write-Log "    $($r.key): git said not found, but GitHub still has it (will try again)"; continue }
                 if (-not $m.ok -and $m.code -ne 404) { Write-Log "ERROR $($r.key): could not reach GitHub (will try again)"; continue }
                 if (-not $gone) { Set-Prop $r 'gone' (Get-Date -Format 'yyyy-MM-dd HH:mm'); Save-Repos $all; Write-Log "=== GONE: $($r.key) ($($r.url)) is no longer on GitHub (deleted or private); the copy at $($r.clone) is kept; checked again once an hour ===" }

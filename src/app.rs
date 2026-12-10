@@ -203,6 +203,9 @@ impl App {
         if log {
             self.events = data::read_events(&self.dir, 300);
         }
+        if log || repos {
+            data::apply_renames(&mut self.events, &self.repos);
+        }
         if res {
             self.results = data::read_results(&self.dir);
         }
@@ -307,7 +310,7 @@ fn kind_color(k: Kind) -> Color32 {
     match k {
         Kind::Commits => GREEN,
         Kind::Clone | Kind::Added | Kind::Back => BLUE,
-        Kind::Change => VIOLET,
+        Kind::Change | Kind::Renamed => VIOLET,
         Kind::Gone | Kind::Dmca => AMBER,
         Kind::Error => RED,
         Kind::Pass => MUTED,
