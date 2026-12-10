@@ -28,6 +28,23 @@ It needs Windows 10 or 11 and [Git for Windows](https://git-scm.com/download/win
 - **Renamed or moved repositories** are followed under their new owner and name, with their history kept. The
   copy's folder stays where it is.
 
+## New ports
+
+Port Tracker can tell you when [vi.hails.app](https://vi.hails.app) finds a new port of a game you care about. It
+is off until you watch a game.
+
+- **Watch games** in Settings, under New ports: search the site's catalog by name and click **Watch**, or click
+  **Watch** next to **VI** (ports on vi.hails.app). Ports the site already knows about stay quiet; only ports found
+  after you start watching a game are shown.
+- **New ports** get a tab of their own, and a notification if notifications are on in Settings. Click **Follow** to
+  add one to your repositories (it is copied like any repository you add), or **Dismiss** to take it off the list.
+  Nothing is downloaded until you click Follow.
+- **How often:** every 30 minutes by default, from 10 minutes up to 6 hours. Each check asks the site once per
+  picked game.
+- **Site key (optional):** without a key the site answers 15 requests per 12 minutes from your connection and none
+  through a VPN. **Get a free key** in Settings raises that to 50 and works from anywhere; the key is shown in full
+  once, then kept only in Port Tracker's settings file. You can also paste a key you already have.
+
 ## Updates
 
 Port Tracker checks for new versions and offers to install them. Settings has two channels: **Stable** (releases)

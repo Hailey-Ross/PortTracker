@@ -1,0 +1,1 @@
+{"key":"pt_FAKEfakeFAKEfakeFAKEfakeFAKEfake","name":"Port Tracker","limit":{"requests":50,"per_seconds":720},"use":"Authorization: Bearer <key>, or X-API-Key: <key>","note":"Shown once: keep it somewhere safe and don't publish it. Unused for 90 days, it lapses. Shared or abused keys get banned.","docs":"https://vi.hails.app/#api"}

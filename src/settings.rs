@@ -1,3 +1,4 @@
+use crate::ports::{Game, DEFAULT_INTERVAL};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -11,6 +12,9 @@ pub struct Settings {
     pub notify: bool,
     pub autostart: bool,
     pub close_action: String,
+    pub games: Vec<Game>,
+    pub site_key: String,
+    pub ports_interval_min: u32,
 }
 
 impl Default for Settings {
@@ -23,6 +27,9 @@ impl Default for Settings {
             notify: false,
             autostart: false,
             close_action: "ask".into(),
+            games: Vec::new(),
+            site_key: String::new(),
+            ports_interval_min: DEFAULT_INTERVAL,
         }
     }
 }

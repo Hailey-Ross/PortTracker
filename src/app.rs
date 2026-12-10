@@ -1,4 +1,6 @@
 use crate::data::{self, Event, Kind, Pass, Repo, RequestResult, Status};
+use crate::ports::{self, Cmd, Ports};
+use crate::ports_ui::{self, Action, PortsUi};
 use crate::settings::Settings;
 use crate::supervisor::{SupState, Supervisor};
 use crate::system;
@@ -7,7 +9,7 @@ use crate::update::{self, UpdateState, Updater};
 use chrono::{DateTime, Local, TimeZone};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Sense, Vec2};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindo
 enum Tab {
     Activity,
     Repos,
+    NewPorts,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -68,6 +71,13 @@ pub struct App {
     _tray: Option<TrayIcon>,
     git_ok: bool,
     seq: u32,
+    ports: Ports,
+    pui: PortsUi,
+    was_settings: bool,
+}
+
+fn ports_config(s: &Settings) -> ports::Config {
+    ports::Config { games: s.games.clone(), key: s.site_key.clone(), interval_min: s.ports_interval_min, notify: s.notify }
 }
 
 fn show(hwnd: isize) {
@@ -125,6 +135,7 @@ impl App {
         let settings = Settings::load(&dir);
         let hwnd = window_handle(cc);
         let tray = make_tray(hwnd, dir.clone());
+        let ports = Ports::start(dir.clone(), ports_config(&settings));
         let mut a = App {
             sup: Supervisor::start(dir.clone()),
             upd: Updater::start(settings.channel.clone()),
@@ -160,6 +171,9 @@ impl App {
             _tray: tray,
             git_ok: system::has_program("git"),
             seq: 0,
+            ports,
+            pui: PortsUi::default(),
+            was_settings: false,
         };
         a.reload();
         a
@@ -226,6 +240,62 @@ impl App {
 
     fn save_settings(&mut self) {
         let _ = self.settings.save(&self.dir);
+        self.ports.configure(ports_config(&self.settings));
+    }
+
+    fn ports_actions(&mut self, acts: Vec<Action>) {
+        for a in acts {
+            match a {
+                Action::Pick(g) => {
+                    if !self.settings.games.iter().any(|x| x.id == g.id) {
+                        self.ports.pick(&g);
+                        self.settings.games.push(g);
+                        self.save_settings();
+                    }
+                }
+                Action::Unpick(id) => {
+                    self.settings.games.retain(|g| g.id != id);
+                    self.ports.forget(&id);
+                    self.save_settings();
+                }
+                Action::Search(q) => self.ports.send(Cmd::Search(q)),
+                Action::Interval(m) => {
+                    self.settings.ports_interval_min = m;
+                    self.save_settings();
+                }
+                Action::MakeKey => self.ports.make_key(),
+                Action::SaveKey(k) => {
+                    self.settings.site_key = k;
+                    self.pui.created = None;
+                    self.save_settings();
+                    self.ports.send(Cmd::KeyInfo);
+                }
+                Action::RemoveKey => {
+                    self.settings.site_key.clear();
+                    self.pui.created = None;
+                    self.save_settings();
+                }
+                Action::HideKey => self.pui.created = None,
+                Action::Follow(repo) => {
+                    self.add_text = repo.clone();
+                    self.add_repo();
+                    if self.add_note.is_none() {
+                        self.ports.dismiss(&repo);
+                    }
+                }
+                Action::Dismiss(repo) => self.ports.dismiss(&repo),
+            }
+        }
+    }
+
+    fn take_new_key(&mut self) {
+        let made = self.ports.shared.lock().unwrap().new_key.take();
+        if let Some(k) = made {
+            self.settings.site_key = k.clone();
+            self.pui.created = Some(k);
+            self.save_settings();
+            self.ports.send(Cmd::KeyInfo);
+        }
     }
 
     fn request(&mut self, op: &str, repo: &str, extra: Value, label: String) {
@@ -268,6 +338,23 @@ impl App {
     fn check_pending(&self, now: DateTime<Local>) -> bool {
         self.check_asked.is_some_and(|a| (now - a).num_minutes() < 10 && !self.passes.last().is_some_and(|p| p.ended.with_timezone(&Local) >= a))
     }
+}
+
+fn tab_bar(ui: &mut egui::Ui, tab: &mut Tab, repos: usize, new_ports: Option<usize>, search: &mut String) {
+    ui.horizontal(|ui| {
+        ui.selectable_value(tab, Tab::Activity, RichText::new("Activity").size(13.0));
+        ui.selectable_value(tab, Tab::Repos, RichText::new(format!("Repositories ({repos})")).size(13.0));
+        if let Some(n) = new_ports {
+            let label = if n > 0 { format!("New ports ({n})") } else { "New ports".to_owned() };
+            ui.selectable_value(tab, Tab::NewPorts, RichText::new(label).size(13.0));
+        }
+        if *tab == Tab::Repos {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let w = ui.available_width().clamp(60.0, 130.0);
+                ui.add(egui::TextEdit::singleline(search).hint_text("filter").desired_width(w));
+            });
+        }
+    });
 }
 
 fn build_feed(events: &[Event], passes: &[Pass]) -> Vec<Event> {
@@ -342,6 +429,15 @@ impl eframe::App for App {
         if self.last_read.elapsed() >= Duration::from_secs(1) {
             self.reload();
         }
+        self.take_new_key();
+        let in_settings = self.view == View::Settings;
+        if in_settings && !self.was_settings && !self.settings.site_key.is_empty() {
+            self.ports.send(Cmd::KeyInfo);
+        }
+        if !in_settings && self.was_settings {
+            self.pui.created = None;
+        }
+        self.was_settings = in_settings;
         if ctx.input(|i| i.viewport().close_requested()) {
             match self.settings.close_action.as_str() {
                 "stop" => {}
@@ -433,7 +529,7 @@ impl eframe::App for App {
         if self.close_prompt {
             self.close_dialog(ctx);
         }
-        let fast = busy || !self.pending.is_empty() || matches!(&*self.upd.state.lock().unwrap(), UpdateState::Downloading(_) | UpdateState::Checking);
+        let fast = busy || !self.pending.is_empty() || self.ports.busy() || matches!(&*self.upd.state.lock().unwrap(), UpdateState::Downloading(_) | UpdateState::Checking);
         ctx.request_repaint_after(if fast { Duration::from_millis(80) } else { Duration::from_millis(1000) });
     }
 }
@@ -610,19 +706,24 @@ impl App {
         });
 
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Activity, RichText::new("Activity").size(13.0));
-            ui.selectable_value(&mut self.tab, Tab::Repos, RichText::new(format!("Repositories ({})", self.repos.len())).size(13.0));
-            if self.tab == Tab::Repos {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("filter").desired_width(130.0));
-                });
-            }
-        });
+        let new_count = self.ports.shared.lock().unwrap().store.items.len();
+        let show_new = (!self.settings.games.is_empty() || new_count > 0).then_some(new_count);
+        if show_new.is_none() && self.tab == Tab::NewPorts {
+            self.tab = Tab::Activity;
+        }
+        tab_bar(ui, &mut self.tab, self.repos.len(), show_new, &mut self.search);
         ui.add_space(2.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
             Tab::Activity => self.activity(ui),
             Tab::Repos => self.repo_list(ui),
+            Tab::NewPorts => {
+                let followed: HashSet<String> = self.repos.iter().map(|r| r.id()).collect();
+                let acts = {
+                    let sh = self.ports.shared.lock().unwrap();
+                    ports_ui::new_ports(ui, &sh, &self.settings.games, &followed, self.settings.ports_interval_min)
+                };
+                self.ports_actions(acts);
+            }
         });
     }
 
@@ -740,6 +841,13 @@ impl App {
         });
 
         ui.add_space(4.0);
+        let acts = {
+            let sh = self.ports.shared.lock().unwrap();
+            self.pui.settings_card(ui, &sh, &self.settings.games, &self.settings.site_key, self.settings.ports_interval_min)
+        };
+        self.ports_actions(acts);
+
+        ui.add_space(4.0);
         card(ui, |ui| {
             ui.label(RichText::new("Updates").size(13.0).strong());
             ui.horizontal_wrapped(|ui| {
@@ -792,7 +900,7 @@ impl App {
                 }
             }
             let mut notify = self.settings.notify;
-            if ui.checkbox(&mut notify, "Show a notification when a repository gets new commits").changed() {
+            if ui.checkbox(&mut notify, "Show a notification when a repository gets new commits or a new port is found").changed() {
                 self.settings.notify = notify;
                 self.save_settings();
             }
@@ -1040,4 +1148,26 @@ pub fn watch_relaunch(dir: &Path) {
         }
         std::thread::sleep(Duration::from_secs(1));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports_ui::kit::Kit;
+
+    #[test]
+    fn new_ports_tab_shows_only_when_on_and_opens() {
+        let mut k = Kit::new();
+        let mut tab = Tab::Activity;
+        let mut search = String::new();
+        let mut shown: Option<usize> = None;
+        k.frame(vec![], &mut |ui| tab_bar(ui, &mut tab, 4, shown, &mut search));
+        assert_eq!(k.count("New ports"), 0, "no tab until a game is picked");
+        shown = Some(3);
+        k.frame(vec![], &mut |ui| tab_bar(ui, &mut tab, 4, shown, &mut search));
+        k.click("New ports (3)", 0, &mut |ui| tab_bar(ui, &mut tab, 4, shown, &mut search));
+        assert!(tab == Tab::NewPorts);
+        k.click("Repositories (4)", 0, &mut |ui| tab_bar(ui, &mut tab, 4, shown, &mut search));
+        assert!(tab == Tab::Repos);
+    }
 }

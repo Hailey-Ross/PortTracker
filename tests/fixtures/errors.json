@@ -1,0 +1,11 @@
+[
+ {"status":403,"retry_after":null,"body":{"error":{"code":"vpn_refused","message":"Keys are made from a normal connection, not a VPN or a server. The key then works from anywhere."}}},
+ {"status":403,"retry_after":86400,"body":{"error":{"code":"key_making_banned","message":"This address can't make new keys for 24 hours: it retired and remade keys more than 3 times in 6 hours."}}},
+ {"status":429,"retry_after":5400,"body":{"error":{"code":"one_key_a_day","message":"One new key per address a day; the next in 1 h 30 min."}}},
+ {"status":409,"retry_after":null,"body":{"error":{"code":"too_many_keys","message":"This address already has 3 live keys; delete one first (DELETE /api/v1/keys/me with that key)."}}},
+ {"status":429,"retry_after":300,"body":{"error":{"code":"rate_limited","message":"15 requests per 12 minutes; try again in 300 s (an If-None-Match request for data you have is free)."}}},
+ {"status":503,"retry_after":60,"body":{"error":{"code":"compiling","message":"Compiling data for this endpoint; try again in about 60 s."}}},
+ {"status":401,"retry_after":null,"body":{"error":{"code":"invalid_key","message":"Unknown API key. Without a key you get the anonymous limit."}}},
+ {"status":404,"retry_after":null,"body":{"error":{"code":"unknown_game","message":"No such game. /api/v1/games lists them (?q= searches)."}}},
+ {"status":403,"retry_after":null,"body":{"error":{"code":"banned","message":"Banned for 1 h: too many wrong API keys."}}}
+]

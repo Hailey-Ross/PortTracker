@@ -3,6 +3,8 @@
 mod app;
 mod data;
 mod install;
+mod ports;
+mod ports_ui;
 mod radar;
 mod settings;
 mod supervisor;
