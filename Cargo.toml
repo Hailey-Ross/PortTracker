@@ -1,6 +1,6 @@
 [package]
 name = "port-tracker"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Keeps local copies of GitHub repositories up to date, with a small Windows widget"
 license = "MIT"
