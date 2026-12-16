@@ -15,6 +15,7 @@ $CheckNowFlag = Join-Path $DataDir 'check-now.flag'
 New-Item -ItemType Directory -Force $DataDir | Out-Null
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:GCM_INTERACTIVE = 'never'
+foreach ($v in 'GIT_ASKPASS', 'SSH_ASKPASS') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
 
 function Write-Log([string]$Text) {
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Text
@@ -128,10 +129,207 @@ function Get-RepoMeta([string]$Key) {
     }
 }
 
+function Test-GitHubUrl([string]$Url) { return $Url -match '^https?://(www\.)?github\.com/' }
+
+function Get-Remote($R) {
+    $n = [string](Get-Prop $R 'remote')
+    if ($n) { return $n }
+    return 'origin'
+}
+
+function Get-Host([string]$Url) {
+    if ($Url -match '^[a-z]+://([^/]+)') { return $matches[1].ToLower() }
+    return ''
+}
+
+function Format-GitUrl([string]$Url) {
+    return (($Url.Trim() -replace '^[a-z]+://', '').TrimEnd('/') -replace '\.git$', '').ToLower()
+}
+
+function Find-MirrorUrls([string]$Text) {
+    $found = New-Object System.Collections.ArrayList
+    if (-not $Text) { return ,$found }
+    $rx = '(?i)\bmirror(?:ed)?\b(?:\s+(?:of|from))?\s*:?\s*[<(\[`*]*(?<scheme>[a-z][a-z0-9+.-]*://)?(?<host>(?:[a-z0-9-]+\.)+[a-z]{2,})(?<path>(?:/[\w.~-]+){2,})'
+    foreach ($m in [regex]::Matches($Text, $rx)) {
+        $scheme = $m.Groups['scheme'].Value.ToLower()
+        if ($scheme -and $scheme -ne 'https://') { continue }
+        $hostName = $m.Groups['host'].Value.ToLower()
+        if ($hostName -match '(^|\.)github\.com$') { continue }
+        $path = ($m.Groups['path'].Value.TrimEnd('.') -replace '\.git$', '')
+        $url = "https://$hostName$path"
+        if (-not ($found | Where-Object { (Format-GitUrl $_) -eq (Format-GitUrl $url) })) { [void]$found.Add($url) }
+    }
+    return ,$found
+}
+
+function Find-HomepageUrl([string]$Homepage) {
+    $h = "$Homepage".Trim()
+    if ($h -notmatch '^https://(?<host>(?:[a-z0-9-]+\.)+[a-z]{2,})(?<path>(?:/[\w.~-]+){2,})/?$') { return '' }
+    if ($matches['host'] -match '(^|\.)github\.(com|io)$') { return '' }
+    return ('https://{0}{1}' -f $matches['host'].ToLower(), ($matches['path'] -replace '\.git$', ''))
+}
+
+function Get-ReadmeTop($R) {
+    if (-not $R.clone -or -not (Test-Path (Join-Path $R.clone '.git'))) { return '' }
+    $rev = "$(Get-Remote $R)/$($R.branch)"
+    git -C $R.clone rev-parse --verify --quiet $rev 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { $rev = 'HEAD' }
+    foreach ($name in @('README.md', 'README', 'README.txt', 'readme.md', 'Readme.md')) {
+        $t = @(git -C $R.clone show "${rev}:$name" 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $t.Count) { return (($t | Select-Object -First 60) -join "`n") }
+    }
+    return ''
+}
+
+function Find-MirrorsOnGitHub([string]$Key) {
+    $votes = [ordered]@{}
+    $who = @{}
+    try {
+        $q = [uri]::EscapeDataString("`"$Key`" in:description fork:true")
+        $res = Invoke-GitHub 'GET' "/search/repositories?q=$q&per_page=50"
+    } catch { return @() }
+    foreach ($it in @($res.items)) {
+        if (-not $it -or -not $it.fork) { continue }
+        foreach ($u in (Find-MirrorUrls ([string]$it.description))) {
+            $n = Format-GitUrl $u
+            if (-not $votes.Contains($n)) { $votes[$n] = 0; $who[$n] = [pscustomobject]@{ url = $u; repo = [string]$it.full_name } }
+            $votes[$n]++
+        }
+    }
+    $best = @($votes.Keys | Sort-Object { -$votes[$_] } | Select-Object -First 3)
+    $out = @()
+    foreach ($n in $best) {
+        $m = Get-RepoMeta $who[$n].repo
+        if (-not $m.ok) { if ($m.code -eq 403 -or $m.code -eq 429) { break } continue }
+        $parents = @([string]$m.meta.parent.full_name, [string]$m.meta.source.full_name) | Where-Object { $_ }
+        if ($parents | Where-Object { $_ -ieq $Key }) { $out += $who[$n].url }
+        else { Write-Log "    ${Key}: $($who[$n].repo) names $($who[$n].url) as the real host, but it is not a fork of $Key; not used" }
+    }
+    return $out
+}
+
+function Test-RealHost($R, [string]$Url, [string]$Commit) {
+    $out = @(git ls-remote --symref $Url 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $out.Count) { return $null }
+    $heads = @{}
+    $default = ''
+    foreach ($line in $out) {
+        if ("$line" -match '^ref: refs/heads/(\S+)\s+HEAD$') { $default = $matches[1]; continue }
+        if ("$line" -match '^([0-9a-f]{40})\s+refs/heads/(\S+)$') { $heads[$matches[2]] = $matches[1] }
+    }
+    $branch = if ($heads.ContainsKey([string]$R.branch)) { [string]$R.branch } elseif ($default -and $heads.ContainsKey($default)) { $default } else { '' }
+    if (-not $branch) { return $null }
+    if (-not $Commit) { return $null }
+    if ($heads[$branch] -eq $Commit) { return $branch }
+    $tmp = 'refs/port-tracker/real-host-check'
+    git -C $R.clone fetch --quiet --no-tags $Url "+refs/heads/${branch}:$tmp" 2>$null
+    $fetched = $LASTEXITCODE -eq 0
+    $has = $false
+    if ($fetched) {
+        git -C $R.clone merge-base --is-ancestor $Commit $tmp 2>$null
+        $has = $LASTEXITCODE -eq 0
+    }
+    git -C $R.clone update-ref -d $tmp 2>$null
+    if ($has) { return $branch }
+    return $null
+}
+
+function Get-RemoteFor($R, [string]$Url) {
+    $names = @(git -C $R.clone remote 2>$null)
+    foreach ($n in $names) {
+        $u = [string](git -C $R.clone remote get-url $n 2>$null)
+        if ($u -and (Format-GitUrl $u) -eq (Format-GitUrl $Url)) { return $n }
+    }
+    $base = (Get-Host $Url) -replace '[^\w.-]', '-'
+    if (-not $base) { $base = 'real-host' }
+    $name = $base
+    for ($i = 2; $names -contains $name; $i++) { $name = "$base-$i" }
+    git -C $R.clone remote add $name $Url 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return $name
+}
+
+function Move-Tracking($R, [string]$Remote, [string]$Branch) {
+    if ($Branch -ne $R.branch) {
+        $on = git -C $R.clone branch --show-current 2>$null
+        $dirty = git -C $R.clone status --porcelain --untracked-files=no --ignore-submodules=all 2>$null
+        if ($on -eq $R.branch -and -not $dirty) { git -C $R.clone checkout --quiet -B $Branch --track "$Remote/$Branch" 2>$null; return }
+    }
+    git -C $R.clone rev-parse --verify --quiet "refs/heads/$Branch" 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { git -C $R.clone branch --quiet --set-upstream-to="$Remote/$Branch" $Branch 2>$null }
+}
+
+function Restore-Mirror($R, $All, $State) {
+    $mirror = [string](Get-Prop $R 'mirror')
+    if (-not $mirror -or -not $R.clone -or -not (Test-Path (Join-Path $R.clone '.git'))) { return $false }
+    $out = @(git ls-remote --symref $mirror 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $out.Count) { return $false }
+    $heads = @{}
+    $default = ''
+    foreach ($line in $out) {
+        if ("$line" -match '^ref: refs/heads/(\S+)\s+HEAD$') { $default = $matches[1]; continue }
+        if ("$line" -match '^([0-9a-f]{40})\s+refs/heads/(\S+)$') { $heads[$matches[2]] = $matches[1] }
+    }
+    $branch = if ($heads.ContainsKey([string]$R.branch)) { [string]$R.branch } elseif ($default -and $heads.ContainsKey($default)) { $default } else { '' }
+    if (-not $branch) { return $false }
+    $remote = Get-RemoteFor $R $mirror
+    if (-not $remote) { return $false }
+    git -C $R.clone fetch --quiet $remote $branch 2>$null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    git -C $R.clone merge-base --is-ancestor "$remote/$branch" HEAD 2>$null
+    if ($LASTEXITCODE -eq 0) { $State[(Get-Key $R)] = [string](git -C $R.clone rev-parse "$remote/$branch" 2>$null); Save-State $State }
+    Move-Tracking $R $remote $branch
+    $old = [string]$R.url
+    $R.url = $mirror
+    $R.branch = $branch
+    if ($remote -eq 'origin') { $R.PSObject.Properties.Remove('remote') } else { Set-Prop $R 'remote' $remote }
+    foreach ($p in 'mirror', 'gone', 'dmca', 'mirror_checked') { $R.PSObject.Properties.Remove($p) }
+    Save-Repos $All
+    Write-Log "=== FELL BACK: $($R.key) -> $mirror; the real host $old is gone, so its GitHub mirror is followed again; the copy at $($R.clone) fetches from remote '$remote' ==="
+    return $true
+}
+
+function Find-RealHost($R, $All, $State, $Meta, [bool]$Search) {
+    if (-not $R.clone -or -not (Test-Path (Join-Path $R.clone '.git'))) { return $false }
+    $key = Get-Key $R
+    $commit = $State[$key]
+    if (-not $commit) { $commit = [string](git -C $R.clone rev-parse --verify --quiet "$(Get-Remote $R)/$($R.branch)" 2>$null) }
+    if (-not $commit) { $commit = [string](git -C $R.clone rev-parse HEAD 2>$null) }
+    $tries = New-Object System.Collections.ArrayList
+    $add = { param($u, $why) if ($u -and -not ($tries | Where-Object { (Format-GitUrl $_.url) -eq (Format-GitUrl $u) })) { [void]$tries.Add([pscustomobject]@{ url = $u; why = $why }) } }
+    if ($Meta) {
+        foreach ($u in (Find-MirrorUrls ([string]$Meta.description))) { & $add $u 'its GitHub description names it' }
+        & $add (Find-HomepageUrl ([string]$Meta.homepage)) 'its GitHub homepage points at it'
+    }
+    foreach ($u in (Find-MirrorUrls (Get-ReadmeTop $R))) { & $add $u 'its README names it' }
+    if ($Search -and -not $tries.Count) {
+        foreach ($u in (Find-MirrorsOnGitHub ([string]$R.key))) { & $add $u 'forks of it on GitHub name it' }
+    }
+    foreach ($t in @($tries | Select-Object -First 4)) {
+        $branch = Test-RealHost $R $t.url $commit
+        if (-not $branch) { Write-Log "    $($R.key): $($t.url) is named as the real host ($($t.why)), but it does not have this history; not followed"; continue }
+        $remote = Get-RemoteFor $R $t.url
+        if (-not $remote) { Write-Log "ERROR $($R.key): could not add $($t.url) to the copy at $($R.clone)"; return $false }
+        git -C $R.clone fetch --quiet $remote $branch 2>$null
+        if ($LASTEXITCODE -ne 0) { Write-Log "ERROR $($R.key): could not fetch from $($t.url) (will try again)"; return $false }
+        Move-Tracking $R $remote $branch
+        $old = [string]$R.url
+        if (Test-GitHubUrl $old) { Set-Prop $R 'mirror' $old }
+        $R.url = $t.url
+        $R.branch = $branch
+        Set-Prop $R 'remote' $remote
+        $R.PSObject.Properties.Remove('gone'); $R.PSObject.Properties.Remove('dmca'); $R.PSObject.Properties.Remove('mirror_checked')
+        Save-Repos $All
+        Write-Log "=== REAL HOST: $($R.key) -> $($t.url) ($($t.why)); GitHub $old was a mirror; the copy at $($R.clone) now fetches from remote '$remote' ==="
+        return $true
+    }
+    return $false
+}
+
 function Get-RemoteHeads($Repos) {
     $heads = @{}
     if (-not $script:Token) { return $heads }
-    $ask = @($Repos | Where-Object { $_.branch -and -not (Get-Prop $_ 'gone') -and -not (Get-Prop $_ 'dmca') -and -not (Get-Prop $_ 'paused') })
+    $ask = @($Repos | Where-Object { $_.branch -and (Test-GitHubUrl $_.url) -and -not (Get-Prop $_ 'gone') -and -not (Get-Prop $_ 'dmca') -and -not (Get-Prop $_ 'paused') })
     for ($i = 0; $i -lt $ask.Count; $i += 50) {
         $chunk = @($ask[$i..([Math]::Min($i + 50, $ask.Count) - 1)])
         $parts = for ($j = 0; $j -lt $chunk.Count; $j++) {
@@ -185,7 +383,7 @@ function Find-Renames($All, $Heads, $State, [bool]$Hourly) {
         return $moved
     }
     if (-not $Hourly) { return $false }
-    $list = @($All | Where-Object { -not (Get-Prop $_ 'gone') -and -not (Get-Prop $_ 'dmca') -and -not (Get-Prop $_ 'paused') })
+    $list = @($All | Where-Object { (Test-GitHubUrl $_.url) -and -not (Get-Prop $_ 'gone') -and -not (Get-Prop $_ 'dmca') -and -not (Get-Prop $_ 'paused') })
     if (-not $list.Count) { return $false }
     for ($n = 0; $n -lt [Math]::Min(10, $list.Count); $n++) {
         $script:RenameAt = ([int]$script:RenameAt + 1) % $list.Count
@@ -265,6 +463,11 @@ function Add-Repo([string]$Key, [string]$Id, $Repos) {
     $state[$full.ToLower()] = [string](git -C $folder rev-parse HEAD 2>$null)
     Save-State $state
     Write-Log ("=== NEW CLONE: {0} (added) into {1}, branch {2} ===" -f $full, $folder, $meta.default_branch)
+    $r = $Repos[$Repos.Count - 1]
+    if (Find-RealHost $r $Repos $state $meta $false) {
+        Set-Result $Id $true "copied into $folder; GitHub is a mirror, so it follows $($r.url)"
+        return $true
+    }
     Set-Result $Id $true "copied into $folder"
     return $true
 }
@@ -320,13 +523,24 @@ function Invoke-Requests {
                 if ($LASTEXITCODE -ne 0) { Set-Result $id $false "the repository has no branch '$b'"; break }
                 $dirty = git -C $r.clone status --porcelain --untracked-files=no --ignore-submodules=all 2>$null
                 if ($dirty) { Set-Result $id $false 'the copy has local changes; branch not changed'; break }
-                git -C $r.clone fetch --quiet origin "+refs/heads/${b}:refs/remotes/origin/$b" 2>$null
-                git -C $r.clone checkout --quiet -B $b --track "origin/$b" 2>$null
+                $rm = Get-Remote $r
+                git -C $r.clone fetch --quiet $rm "+refs/heads/${b}:refs/remotes/$rm/$b" 2>$null
+                git -C $r.clone checkout --quiet -B $b --track "$rm/$b" 2>$null
                 if ($LASTEXITCODE -ne 0) { Set-Result $id $false 'the copy could not switch branch'; break }
                 $r.branch = $b; Set-Prop $r 'branch_fixed' $true; Save-Repos $repos
                 $state = Get-State; $state[$key] = [string](git -C $r.clone rev-parse HEAD 2>$null); Save-State $state
                 Write-Log "branch: $($r.key) now follows '$b'"
                 Set-Result $id $true "following '$b'"
+            }
+            'find-host' {
+                if (-not (Test-GitHubUrl $r.url)) { Set-Result $id $true "already follows $($r.url)"; break }
+                Write-Log "find the real host: $($r.key)"
+                Set-Status 'checking' "$($r.key): looking for its real Git host"
+                $m = Get-RepoMeta $key
+                if (-not $m.ok -and $m.code -ne 404) { Set-Result $id $false 'GitHub could not be reached; try again'; break }
+                $state = Get-State
+                if (Find-RealHost $r $repos $state $m.meta (-not $m.ok)) { Set-Result $id $true "GitHub is a mirror; now follows $($r.url)"; break }
+                Set-Result $id $true 'no other Git host found; it stays on GitHub'
             }
             default { Set-Result $id $false "unknown request '$op'" }
         }
@@ -338,11 +552,12 @@ function Update-Clone($R, [string]$PrevRemote) {
     $on = git -C $R.clone branch --show-current 2>$null
     if ($on -ne $R.branch) { return "not updated: the copy is on '$on', not '$($R.branch)'" }
     if (git -C $R.clone status --porcelain --untracked-files=no --ignore-submodules=all 2>$null) { return 'not updated: the copy has local changes' }
-    git -C $R.clone merge --ff-only --quiet "origin/$($R.branch)" 2>$null
+    $rm = Get-Remote $R
+    git -C $R.clone merge --ff-only --quiet "$rm/$($R.branch)" 2>$null
     if ($LASTEXITCODE -ne 0) {
         $head = git -C $R.clone rev-parse HEAD 2>$null
         if ($PrevRemote -and $head -eq $PrevRemote) {
-            git -C $R.clone reset --quiet --hard "origin/$($R.branch)" 2>$null
+            git -C $R.clone reset --quiet --hard "$rm/$($R.branch)" 2>$null
             if ($LASTEXITCODE -eq 0) {
                 if (Test-Path (Join-Path $R.clone '.gitmodules')) { git -C $R.clone submodule update --init --quiet 2>$null }
                 return "updated to $(Short (git -C $R.clone rev-parse HEAD)) (upstream rewrote its history)"
@@ -375,6 +590,8 @@ function Test-Repos {
         if (-not (Test-Path $r.clone)) { Write-Log "ERROR $($r.key): no copy at $($r.clone) (skipped)"; continue }
         $h = $heads[$key]
         if ($h -and $h.Oid -and $h.Default -eq $r.branch -and $state[$key] -eq $h.Oid -and (git -C $r.clone rev-parse HEAD 2>$null) -eq $h.Oid) { continue }
+        $onGitHub = Test-GitHubUrl $r.url
+        $where = if ($onGitHub) { 'GitHub' } else { Get-Host $r.url }
         $out = git ls-remote --symref $r.url HEAD "refs/heads/$($r.branch)" 2>&1
         $ok = $LASTEXITCODE -eq 0
         $text = ($out | Out-String)
@@ -384,30 +601,49 @@ function Test-Repos {
             continue
         }
         if (-not $ok -or -not $lines) {
-            $notFound = $text -match 'Repository not found|repository .* not found|could not read Username'
-            if ($notFound) {
+            $notFound = $text -match 'Repository not found|repository .* not found|could not read Username|Authentication failed|returned error: 40[134]'
+            if (-not $notFound) { Write-Log "ERROR $($r.key): could not reach $where (will try again)"; continue }
+            if ($onGitHub) {
                 $m = Get-RepoMeta $key
                 if ($m.ok -and -not $m.meta.private -and (Rename-Repo $r ([string]$m.meta.full_name) $all $state)) { continue }
                 if ($m.ok -and -not $m.meta.private) { Write-Log "    $($r.key): git said not found, but GitHub still has it (will try again)"; continue }
                 if (-not $m.ok -and $m.code -ne 404) { Write-Log "ERROR $($r.key): could not reach GitHub (will try again)"; continue }
-                if (-not $gone) { Set-Prop $r 'gone' (Get-Date -Format 'yyyy-MM-dd HH:mm'); Save-Repos $all; Write-Log "=== GONE: $($r.key) ($($r.url)) is no longer on GitHub (deleted or private); the copy at $($r.clone) is kept; checked again once an hour ===" }
-            } else {
-                Write-Log "ERROR $($r.key): could not reach GitHub (will try again)"
             }
-            continue
+            $moved = $false
+            if (-not $onGitHub -and (Get-Prop $r 'mirror')) { $moved = Restore-Mirror $r $all $state }
+            if (-not $moved) {
+                if (-not $gone) {
+                    $gone = Get-Date -Format 'yyyy-MM-dd HH:mm'
+                    $also = if (Get-Prop $r 'mirror') { ' and its GitHub mirror is gone too' } else { '' }
+                    Set-Prop $r 'gone' $gone; Save-Repos $all
+                    Write-Log "=== GONE: $($r.key) ($($r.url)) is no longer on $where (deleted or private)$also; the copy at $($r.clone) is kept; checked again once an hour ==="
+                }
+                if (-not $onGitHub -or (Get-Prop $r 'mirror_checked')) { continue }
+                Set-Status 'checking' "$($r.key): looking for its real Git host" $i $all.Count
+                if (-not (Find-RealHost $r $all $state $null $true)) {
+                    Set-Prop $r 'mirror_checked' (Get-Date -Format 'yyyy-MM-dd HH:mm'); Save-Repos $all
+                    continue
+                }
+            }
+            $gone = $null; $dmca = $null
+            $out = git ls-remote --symref $r.url HEAD "refs/heads/$($r.branch)" 2>&1
+            $ok = $LASTEXITCODE -eq 0
+            $lines = @($out | Where-Object { $_ -is [string] -and $_ -notmatch '^ref: |\sHEAD$' })
+            if (-not $ok -or -not $lines) { Write-Log "ERROR $($r.key): could not reach $(Get-Host $r.url) (will try again)"; continue }
         }
         if ($gone -or $dmca) {
-            $r.PSObject.Properties.Remove('gone'); $r.PSObject.Properties.Remove('dmca'); Save-Repos $all
-            Write-Log "=== BACK: $($r.key) ($($r.url)) is on GitHub again; followed every pass again ==="
+            $r.PSObject.Properties.Remove('gone'); $r.PSObject.Properties.Remove('dmca'); $r.PSObject.Properties.Remove('mirror_checked'); Save-Repos $all
+            Write-Log "=== BACK: $($r.key) ($($r.url)) is on $where again; followed every pass again ==="
         }
+        $rm = Get-Remote $r
         $sym = @($out | Where-Object { "$_" -match '^ref: refs/heads/(\S+)\s+HEAD' }) | Select-Object -First 1
         if ($sym -match '^ref: refs/heads/(\S+)' -and $matches[1] -ne $r.branch -and -not (Get-Prop $r 'branch_fixed')) {
             $newBranch = $matches[1]
             $on = git -C $r.clone branch --show-current 2>$null
             $dirty = git -C $r.clone status --porcelain --untracked-files=no --ignore-submodules=all 2>$null
             if ($on -eq $r.branch -and -not $dirty) {
-                git -C $r.clone fetch --quiet origin "+refs/heads/${newBranch}:refs/remotes/origin/$newBranch" 2>$null
-                git -C $r.clone checkout --quiet -B $newBranch --track "origin/$newBranch" 2>$null
+                git -C $r.clone fetch --quiet $rm "+refs/heads/${newBranch}:refs/remotes/$rm/$newBranch" 2>$null
+                git -C $r.clone checkout --quiet -B $newBranch --track "$rm/$newBranch" 2>$null
                 if ($LASTEXITCODE -eq 0) {
                     Write-Log "    $($r.key): default branch moved '$($r.branch)' -> '$newBranch'; the copy follows it"
                     $r.branch = $newBranch; Save-Repos $all
@@ -423,13 +659,13 @@ function Test-Repos {
         $head = git -C $r.clone rev-parse HEAD 2>$null
         if (-not $state[$key] -and $now -eq $last) { $state[$key] = $now }
         if ($now -eq $last -and $head -eq $now) { continue }
-        git -C $r.clone fetch --quiet origin $r.branch 2>$null
+        git -C $r.clone fetch --quiet $rm $r.branch 2>$null
         if ($LASTEXITCODE -ne 0) { Write-Log "ERROR $($r.key): new commit $(Short $now), but the fetch failed (will try again)"; continue }
         if ($now -ne $last) {
-            $commits = @(git -C $r.clone log --oneline "$last..origin/$($r.branch)" 2>$null)
+            $commits = @(git -C $r.clone log --oneline "$last..$rm/$($r.branch)" 2>$null)
             $paths = @(@(Get-Prop $r 'paths') | Where-Object { $_ })
             $marked = @()
-            if ($paths.Count) { $marked = @(git -C $r.clone log --oneline "$last..origin/$($r.branch)" -- $paths 2>$null) }
+            if ($paths.Count) { $marked = @(git -C $r.clone log --oneline "$last..$rm/$($r.branch)" -- $paths 2>$null) }
             $tail = if ($paths.Count) { ", $($marked.Count) touch the watched paths" } else { '' }
             Write-Log "=== $($r.key): $(Short $last) -> $(Short $now), $($commits.Count) new commit(s)$tail ==="
             $show = if ($marked.Count) { $marked } else { $commits }
@@ -439,7 +675,7 @@ function Test-Repos {
             $state[$key] = $now
             Save-State $state
         }
-        git -C $r.clone merge-base --is-ancestor "origin/$($r.branch)" HEAD 2>$null
+        git -C $r.clone merge-base --is-ancestor "$rm/$($r.branch)" HEAD 2>$null
         $contains = ($LASTEXITCODE -eq 0)
         if ($head -ne $now -and -not $contains) {
             $result = Update-Clone $r $recorded

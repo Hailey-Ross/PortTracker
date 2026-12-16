@@ -1038,7 +1038,7 @@ impl App {
                     }
                     head.response
                 });
-            let resp = frame.inner.interact(Sense::click()).on_hover_text(format!("{}\nbranch {}\n{}", r.url, r.branch, r.clone));
+            let resp = frame.inner.interact(Sense::click()).on_hover_text(r.hover());
             if resp.clicked() {
                 if open {
                     self.expanded = None;
@@ -1047,8 +1047,12 @@ impl App {
                 }
             }
             resp.context_menu(|ui| {
-                if ui.button("Open on GitHub").clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(&r.url));
+                if let Some(u) = link_buttons(ui, &r, false) {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(&u));
+                    ui.close_menu();
+                }
+                if find_host_item(ui, &r) {
+                    self.request("find-host", &r.key, json!({}), format!("Find the real host of {}", r.key));
                     ui.close_menu();
                 }
                 if ui.button("Open the folder").clicked() {
@@ -1084,8 +1088,8 @@ impl App {
         ui.add_space(4.0);
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Open on GitHub").clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(&r.url));
+            if let Some(u) = link_buttons(ui, r, true) {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(&u));
             }
             if ui.small_button("Open the folder").clicked() {
                 system::open_folder(&r.clone);
@@ -1137,6 +1141,21 @@ impl App {
     }
 }
 
+fn link_buttons(ui: &mut egui::Ui, r: &Repo, small: bool) -> Option<String> {
+    let mut picked = None;
+    for (label, url) in r.links() {
+        let clicked = if small { ui.small_button(&label) } else { ui.button(&label) }.on_hover_text(&url).clicked();
+        if clicked {
+            picked = Some(url);
+        }
+    }
+    picked
+}
+
+fn find_host_item(ui: &mut egui::Ui, r: &Repo) -> bool {
+    r.can_find_host() && ui.button("Find the real host").on_hover_text("Checks once whether this GitHub repository is a mirror of another Git host, and follows that host if it has the same history").clicked()
+}
+
 pub fn watch_relaunch(dir: &Path) {
     let flag = dir.join("relaunch.flag");
     std::thread::spawn(move || loop {
@@ -1169,5 +1188,68 @@ mod tests {
         assert!(tab == Tab::NewPorts);
         k.click("Repositories (4)", 0, &mut |ui| tab_bar(ui, &mut tab, 4, shown, &mut search));
         assert!(tab == Tab::Repos);
+    }
+
+    #[test]
+    fn mirrored_repositories_link_to_the_real_host_and_the_mirror() {
+        let repos: Vec<Repo> = serde_json::from_str(
+            r#"[{"key":"someone/port","url":"https://git.example.org/someone/port","mirror":"https://github.com/someone/port","branch":"main","clone":"C:\\x\\port"},
+                {"key":"other/port","url":"https://github.com/other/port","branch":"main","clone":"C:\\x\\other"}]"#,
+        )
+        .unwrap();
+        for small in [true, false] {
+            let mut k = Kit::new();
+            let mut got: Option<String> = None;
+            let r = repos[0].clone();
+            k.frame(vec![], &mut |ui| {
+                link_buttons(ui, &r, small);
+            });
+            assert_eq!(k.count("Open on git.example.org"), 1);
+            assert_eq!(k.count("Open the GitHub mirror"), 1);
+            assert_eq!(k.count("Open on GitHub"), 0);
+            k.click("Open on git.example.org", 0, &mut |ui| {
+                if let Some(u) = link_buttons(ui, &r, small) {
+                    got = Some(u);
+                }
+            });
+            assert_eq!(got.as_deref(), Some("https://git.example.org/someone/port"));
+            got = None;
+            k.click("Open the GitHub mirror", 0, &mut |ui| {
+                if let Some(u) = link_buttons(ui, &r, small) {
+                    got = Some(u);
+                }
+            });
+            assert_eq!(got.as_deref(), Some("https://github.com/someone/port"));
+            let plain = repos[1].clone();
+            got = None;
+            k.click("Open on GitHub", 0, &mut |ui| {
+                if let Some(u) = link_buttons(ui, &plain, small) {
+                    got = Some(u);
+                }
+            });
+            assert_eq!(got.as_deref(), Some("https://github.com/other/port"));
+            assert_eq!(k.count("Open the GitHub mirror"), 0);
+        }
+    }
+
+    #[test]
+    fn find_the_real_host_shows_only_for_plain_github_repositories() {
+        let repos: Vec<Repo> = serde_json::from_str(
+            r#"[{"key":"someone/port","url":"https://git.example.org/someone/port","mirror":"https://github.com/someone/port"},
+                {"key":"other/port","url":"https://github.com/other/port"}]"#,
+        )
+        .unwrap();
+        let mut k = Kit::new();
+        let mirrored = repos[0].clone();
+        k.frame(vec![], &mut |ui| {
+            find_host_item(ui, &mirrored);
+        });
+        assert_eq!(k.count("Find the real host"), 0);
+        let plain = repos[1].clone();
+        let mut asked = false;
+        k.click("Find the real host", 0, &mut |ui| {
+            asked |= find_host_item(ui, &plain);
+        });
+        assert!(asked, "the click did not reach Find the real host");
     }
 }

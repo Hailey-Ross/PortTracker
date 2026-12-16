@@ -83,6 +83,8 @@ pub struct Repo {
     pub dmca: Option<String>,
     #[serde(default)]
     pub renamed_from: Vec<Renamed>,
+    #[serde(default)]
+    pub mirror: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -95,6 +97,45 @@ pub struct Renamed {
 impl Repo {
     pub fn id(&self) -> String {
         self.key.to_lowercase()
+    }
+
+    pub fn host(&self) -> String {
+        host_of(&self.url)
+    }
+
+    pub fn links(&self) -> Vec<(String, String)> {
+        let host = self.host();
+        let main = if host.is_empty() || host == "github.com" { "Open on GitHub".to_owned() } else { format!("Open on {host}") };
+        let mut out = vec![(main, self.url.clone())];
+        if let Some(m) = self.mirror.as_deref().filter(|m| !m.is_empty() && *m != self.url) {
+            out.push(("Open the GitHub mirror".to_owned(), m.to_owned()));
+        }
+        out
+    }
+
+    pub fn can_find_host(&self) -> bool {
+        self.host() == "github.com" && self.mirror.as_deref().unwrap_or_default().is_empty()
+    }
+
+    pub fn hover(&self) -> String {
+        match self.mirror.as_deref().filter(|m| !m.is_empty()) {
+            Some(m) => format!("{}\nGitHub mirror: {m}\nbranch {}\n{}", self.url, self.branch, self.clone),
+            None => format!("{}\nbranch {}\n{}", self.url, self.branch, self.clone),
+        }
+    }
+}
+
+pub fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or_default().to_lowercase();
+    host.strip_prefix("www.").map(str::to_owned).unwrap_or(host)
+}
+
+fn place_of(r: &str) -> String {
+    let url = r.split_once(" (").and_then(|(_, b)| b.split_once(')')).map(|(u, _)| u).unwrap_or_default();
+    match host_of(url).as_str() {
+        "" | "github.com" => "GitHub".to_owned(),
+        h => h.to_owned(),
     }
 }
 
@@ -274,7 +315,7 @@ pub fn parse_event(at: DateTime<Local>, msg: &str) -> Option<Event> {
         }
         if let Some(r) = body.strip_prefix("GONE: ") {
             let name = first_word(r);
-            return Some(ev(at, Kind::Gone, name, format!("{name} is gone from GitHub")));
+            return Some(ev(at, Kind::Gone, name, format!("{name} is gone from {}", place_of(r))));
         }
         if let Some(r) = body.strip_prefix("TAKEN DOWN (DMCA): ") {
             let name = first_word(r);
@@ -289,7 +330,21 @@ pub fn parse_event(at: DateTime<Local>, msg: &str) -> Option<Event> {
         }
         if let Some(r) = body.strip_prefix("BACK: ") {
             let name = first_word(r);
-            return Some(ev(at, Kind::Back, name, format!("{name} is back on GitHub")));
+            return Some(ev(at, Kind::Back, name, format!("{name} is back on {}", place_of(r))));
+        }
+        if let Some(r) = body.strip_prefix("REAL HOST: ") {
+            let (name, rest) = r.split_once(" -> ")?;
+            let url = first_word(rest);
+            let mut e = ev(at, Kind::Renamed, name, format!("{name} now follows {}", host_of(url)));
+            e.detail = format!("its GitHub repository was a mirror of {url}");
+            return Some(e);
+        }
+        if let Some(r) = body.strip_prefix("FELL BACK: ") {
+            let (name, rest) = r.split_once(" -> ")?;
+            let gone = rest.split_once("the real host ").map(|(_, b)| first_word(b)).unwrap_or_default();
+            let mut e = ev(at, Kind::Renamed, name, format!("{name} follows its GitHub mirror again"));
+            e.detail = format!("{} is gone", host_of(gone));
+            return Some(e);
         }
         if let Some((name, rest)) = body.split_once(": ") {
             if rest.contains(" -> ") && rest.contains("new commit") {
@@ -430,6 +485,42 @@ mod tests {
         assert_eq!(events[4].title, "old-owner/port is now new-owner/port");
         apply_renames(&mut events, &repos);
         assert_eq!(events[0].repo, "new-owner/port");
+    }
+
+    #[test]
+    fn real_host_events_and_places() {
+        let at = Local::now();
+        let e = parse_event(at, "=== REAL HOST: someone/port -> https://git.example.org/someone/port (forks of it on GitHub name it); GitHub https://github.com/someone/port was a mirror; the copy at C:\\x\\port now fetches from remote 'git.example.org' ===").unwrap();
+        assert!(e.kind == Kind::Renamed && e.repo == "someone/port");
+        assert_eq!(e.title, "someone/port now follows git.example.org");
+        assert_eq!(e.detail, "its GitHub repository was a mirror of https://git.example.org/someone/port");
+        let g = parse_event(at, "=== GONE: someone/port (https://github.com/someone/port) is no longer on GitHub (deleted or private); the copy at C:\\x is kept; checked again once an hour ===").unwrap();
+        assert_eq!(g.title, "someone/port is gone from GitHub");
+        let g = parse_event(at, "=== GONE: someone/port (https://git.example.org/someone/port) is no longer on git.example.org (deleted or private); the copy at C:\\x is kept; checked again once an hour ===").unwrap();
+        assert_eq!(g.title, "someone/port is gone from git.example.org");
+        let b = parse_event(at, "=== BACK: someone/port (https://git.example.org/someone/port) is on git.example.org again; followed every pass again ===").unwrap();
+        assert_eq!(b.title, "someone/port is back on git.example.org");
+        let b = parse_event(at, "=== BACK: someone/port (https://github.com/someone/port) is on GitHub again; followed every pass again ===").unwrap();
+        assert_eq!(b.title, "someone/port is back on GitHub");
+        let f = parse_event(at, "=== FELL BACK: someone/port -> https://github.com/someone/port; the real host https://git.example.org/someone/port is gone, so its GitHub mirror is followed again; the copy at C:\\x fetches from remote 'origin' ===").unwrap();
+        assert!(f.kind == Kind::Renamed && f.repo == "someone/port");
+        assert_eq!(f.title, "someone/port follows its GitHub mirror again");
+        assert_eq!(f.detail, "git.example.org is gone");
+    }
+
+    #[test]
+    fn mirrors_keep_both_links() {
+        let repos: Vec<Repo> = serde_json::from_str(
+            r#"[{"key":"someone/port","url":"https://git.example.org/someone/port","mirror":"https://github.com/someone/port","branch":"main","clone":"C:\\x"},
+                {"key":"other/port","url":"https://github.com/other/port"}]"#,
+        )
+        .unwrap();
+        let l = repos[0].links();
+        assert_eq!(l[0], ("Open on git.example.org".to_owned(), "https://git.example.org/someone/port".to_owned()));
+        assert_eq!(l[1], ("Open the GitHub mirror".to_owned(), "https://github.com/someone/port".to_owned()));
+        assert!(repos[0].hover().contains("GitHub mirror: https://github.com/someone/port"));
+        assert_eq!(repos[1].links(), vec![("Open on GitHub".to_owned(), "https://github.com/other/port".to_owned())]);
+        assert_eq!(host_of("https://www.github.com/a/b"), "github.com");
     }
 
     #[test]
