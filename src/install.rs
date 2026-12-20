@@ -1,5 +1,5 @@
 use crate::system;
-use crate::ui::{self, BG, GREEN, MUTED, RED, TEXT};
+use crate::ui::{self, bad as red, good as green, muted};
 use eframe::egui::{self, Color32, Margin, RichText, Sense, Stroke, Vec2};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -66,7 +66,8 @@ pub fn run(app_running: bool) -> eframe::Result {
         "Install Port Tracker",
         options,
         Box::new(move |cc| {
-            ui::style(&cc.egui_ctx);
+            crate::theme::install(&cc.egui_ctx);
+        ui::style(&cc.egui_ctx);
             Ok(Box::new(Installer { progress }))
         }),
     )
@@ -142,9 +143,9 @@ impl eframe::App for Installer {
         if finished.is_some_and(|f| f.elapsed() > Duration::from_millis(1400)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(22))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(crate::theme::p().bg).inner_margin(Margin::same(22))).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui::radar(ui, finished.is_none() && error.is_none(), error.is_none());
+                ui::orb(ui, finished.is_none() && error.is_none(), error.is_none());
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let title = if error.is_some() {
@@ -155,7 +156,7 @@ impl eframe::App for Installer {
                         "Installing Port Tracker"
                     };
                     ui.label(RichText::new(title).size(18.0).strong());
-                    ui.label(RichText::new(format!("Version {}", crate::update::VERSION)).size(11.0).color(MUTED));
+                    ui.label(RichText::new(format!("Version {}", crate::update::VERSION)).size(11.0).color(muted()));
                 });
             });
             ui.add_space(14.0);
@@ -163,17 +164,17 @@ impl eframe::App for Installer {
             let working = steps.iter().any(|s| s.state == StepState::Working) as u8 as f32 * 0.5;
             let target = (done + working) / steps.len() as f32;
             let shown = ctx.animate_value_with_time(egui::Id::new("install-bar"), target, 0.35);
-            ui.add(egui::ProgressBar::new(shown).desired_height(6.0).fill(if error.is_some() { RED } else { GREEN }));
+            ui.add(egui::ProgressBar::new(shown).desired_height(6.0).fill(if error.is_some() { red() } else { green() }));
             ui.add_space(12.0);
             for s in &steps {
                 ui.horizontal(|ui| {
                     mark(ui, s.state);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        let color = if s.state == StepState::Waiting { MUTED } else { TEXT };
+                        let color = if s.state == StepState::Waiting { muted() } else { crate::theme::p().fg };
                         ui.label(RichText::new(&s.title).size(14.0).color(color));
                         if !s.detail.is_empty() {
-                            let dc = if s.state == StepState::Failed { RED } else { MUTED };
+                            let dc = if s.state == StepState::Failed { red() } else { muted() };
                             ui.add(egui::Label::new(RichText::new(&s.detail).size(11.0).color(dc)).truncate());
                         }
                     });
@@ -182,7 +183,7 @@ impl eframe::App for Installer {
             }
             if let Some(e) = &error {
                 ui.add_space(4.0);
-                ui.label(RichText::new(e).size(12.0).color(RED));
+                ui.label(RichText::new(e).size(12.0).color(red()));
                 if ui.button("Close").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -198,22 +199,22 @@ fn mark(ui: &mut egui::Ui, state: StepState) {
     let c = rect.center();
     match state {
         StepState::Waiting => {
-            p.circle_stroke(c, 8.0, Stroke::new(1.5_f32, MUTED.gamma_multiply(0.6)));
+            p.circle_stroke(c, 8.0, Stroke::new(1.5_f32, muted().gamma_multiply(0.6)));
         }
         StepState::Working => {
             let t = ui.input(|i| i.time) as f32 * 5.0;
-            p.circle_stroke(c, 8.0, Stroke::new(1.5_f32, MUTED.gamma_multiply(0.3)));
+            p.circle_stroke(c, 8.0, Stroke::new(1.5_f32, muted().gamma_multiply(0.3)));
             let pts: Vec<egui::Pos2> = (0..=16).map(|k| c + Vec2::angled(t + k as f32 * 0.12) * 8.0).collect();
-            p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, GREEN)));
+            p.add(egui::Shape::line(pts, Stroke::new(2.0_f32, green())));
         }
         StepState::Done => {
-            p.circle_filled(c, 9.0, GREEN);
+            p.circle_filled(c, 9.0, green());
             let ink = Color32::from_rgb(14, 40, 28);
             p.line_segment([c + Vec2::new(-4.0, 0.5), c + Vec2::new(-1.0, 3.5)], Stroke::new(2.0_f32, ink));
             p.line_segment([c + Vec2::new(-1.0, 3.5), c + Vec2::new(4.5, -3.0)], Stroke::new(2.0_f32, ink));
         }
         StepState::Failed => {
-            p.circle_filled(c, 9.0, RED);
+            p.circle_filled(c, 9.0, red());
             let ink = Color32::from_rgb(50, 12, 12);
             p.line_segment([c + Vec2::new(-3.5, -3.5), c + Vec2::new(3.5, 3.5)], Stroke::new(2.0_f32, ink));
             p.line_segment([c + Vec2::new(3.5, -3.5), c + Vec2::new(-3.5, 3.5)], Stroke::new(2.0_f32, ink));

@@ -53,3 +53,9 @@ and **Dev** (the newest build, possibly rough).
 ## License
 
 [MIT](LICENSE)
+
+The bundled fonts in `assets/fonts` are under the SIL Open Font License 1.1, each with its license text next to it:
+Oswald ([OFL-Oswald.txt](assets/fonts/OFL-Oswald.txt)), Barlow Condensed
+([OFL-BarlowCondensed.txt](assets/fonts/OFL-BarlowCondensed.txt)), Share Tech Mono
+([OFL-ShareTechMono.txt](assets/fonts/OFL-ShareTechMono.txt)) and a subset of Noto Sans JP
+([OFL-NotoSansJP.txt](assets/fonts/OFL-NotoSansJP.txt)).

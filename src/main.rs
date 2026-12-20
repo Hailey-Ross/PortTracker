@@ -2,6 +2,7 @@
 
 mod app;
 mod data;
+mod hero;
 mod install;
 mod ports;
 mod ports_ui;
@@ -9,6 +10,7 @@ mod radar;
 mod settings;
 mod supervisor;
 mod system;
+mod theme;
 mod ui;
 mod update;
 
@@ -71,9 +73,12 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Port Tracker")
-            .with_inner_size([440.0, 700.0])
+            .with_inner_size([456.0, 740.0])
             .with_min_inner_size([380.0, 460.0])
+            .with_decorations(false)
+            .with_transparent(true)
             .with_icon(Arc::new(ui::icon(64))),
+        dithering: false,
         ..Default::default()
     };
     eframe::run_native("Port Tracker", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, dir)))))

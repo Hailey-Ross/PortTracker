@@ -1,7 +1,8 @@
 use crate::ports::{self, clamp_interval, every, Game, KeyMake, NewPort, Shared, MAX_INTERVAL, MIN_INTERVAL};
+use crate::theme::{body, mono, p};
 use crate::ui::*;
 use chrono::Local;
-use eframe::egui::{self, CornerRadius, Margin, RichText};
+use eframe::egui::{self, Stroke, Vec2};
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -39,13 +40,21 @@ fn plural(n: u64) -> String {
 }
 
 fn game_row(ui: &mut egui::Ui, g: &Game, note: &str, picked: bool, out: &mut Vec<Action>) {
+    let c = p();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&g.name).size(12.0));
-        ui.label(RichText::new(note).size(11.0).color(MUTED));
+        let right = if picked { 80.0 } else { 70.0 };
+        ui.allocate_ui_with_layout(Vec2::new((ui.available_width() - right).max(40.0), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let nw = ui.available_width() * 0.62;
+            ui.allocate_ui_with_layout(Vec2::new(nw, 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                line(ui, &g.name, &g.name, body(15.0), c.fg, 0.0);
+            });
+            line(ui, note, note, mono(10.0), c.fg3, 0.0);
+        });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if picked {
-                badge(ui, "watching", GREEN);
-            } else if ui.small_button("Watch").on_hover_text(format!("Watch {} for new ports", g.name)).clicked() {
+                badge(ui, "watching", good());
+            } else if pill(ui, "Watch", Pill::Outline, 28.0).on_hover_text(format!("Watch {} for new ports", g.name)).clicked() {
                 out.push(Action::Pick(g.clone()));
             }
         });
@@ -55,29 +64,32 @@ fn game_row(ui: &mut egui::Ui, g: &Game, note: &str, picked: bool, out: &mut Vec
 impl PortsUi {
     pub fn settings_card(&mut self, ui: &mut egui::Ui, sh: &Shared, games: &[Game], key: &str, interval: u32) -> Vec<Action> {
         let mut out = Vec::new();
+        let c = p();
         card(ui, |ui| {
-            ui.label(RichText::new("New ports").size(13.0).strong());
-            ui.label(RichText::new("Watch games, and Port Tracker tells you when vi.hails.app finds a new port of one. Nothing is downloaded until you click Follow.").size(12.0).color(MUTED));
+            card_head(ui, "New ports", "新着");
+            text(ui, "Watch games, and Port Tracker tells you when vi.hails.app finds a new port of one. Nothing is downloaded until you click Follow.", 14.0, c.fg2);
             if games.is_empty() {
-                ui.label(RichText::new("Off: watch a game to turn it on.").size(12.0).color(AMBER));
+                text(ui, "Off: watch a game to turn it on.", 14.0, warn());
             }
             for g in games {
                 ui.horizontal(|ui| {
-                    dot(ui, if sh.errors.contains_key(&g.id) { RED } else { GREEN });
-                    ui.label(RichText::new(&g.name).size(12.0));
+                    dot(ui, if sh.errors.contains_key(&g.id) { bad() } else { good() });
+                    ui.allocate_ui_with_layout(Vec2::new((ui.available_width() - 84.0).max(40.0), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        line(ui, &g.name, &g.name, body(15.0), c.fg, 0.0);
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Remove").on_hover_text("Stop watching this game for new ports").clicked() {
+                        if pill(ui, "Remove", Pill::Ghost, 28.0).on_hover_text("Stop watching this game for new ports").clicked() {
                             out.push(Action::Unpick(g.id.clone()));
                         }
                     });
                 });
                 if let Some(e) = sh.errors.get(&g.id) {
-                    ui.add(egui::Label::new(RichText::new(e).size(11.0).color(RED)).wrap());
+                    text(ui, e, 13.0, bad());
                 }
             }
 
             ui.add_space(4.0);
-            let r = ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("search games").desired_width(ui.available_width()));
+            let r = field(ui, &mut self.query, "search games", false, ui.available_width());
             let now = ui.input(|i| i.time);
             if r.changed() {
                 self.typed_at = Some(now);
@@ -101,13 +113,13 @@ impl PortsUi {
             if q.chars().count() >= 2 {
                 if self.typed_at.is_some() || sh.searching.as_deref() == Some(q.as_str()) {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(12.0).color(BLUE));
-                        ui.label(RichText::new("Searching...").size(12.0).color(MUTED));
+                        ui.add(egui::Spinner::new().size(12.0).color(c.b));
+                        monoline(ui, "Searching...", 11.0, c.fg3);
                     });
                 } else {
                     match sh.searches.get(&q) {
                         Some(Ok(hits)) if hits.is_empty() => {
-                            ui.label(RichText::new("No game matches.").size(12.0).color(MUTED));
+                            text(ui, "No game matches.", 14.0, c.fg3);
                         }
                         Some(Ok(hits)) => {
                             for h in hits.iter().take(12) {
@@ -115,7 +127,7 @@ impl PortsUi {
                             }
                         }
                         Some(Err(e)) => {
-                            ui.add(egui::Label::new(RichText::new(e).size(12.0).color(RED)).wrap());
+                            text(ui, e, 13.0, bad());
                         }
                         None => {}
                     }
@@ -124,70 +136,70 @@ impl PortsUi {
 
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Check for new ports every").size(12.0));
+                text(ui, "Check for new ports every", 14.0, c.fg);
                 let mut m = clamp_interval(interval);
                 ui.add(egui::Slider::new(&mut m, MIN_INTERVAL..=MAX_INTERVAL).logarithmic(true).step_by(5.0).show_value(false));
-                ui.label(RichText::new(every(m)).size(12.0));
+                monoline(ui, &every(m), 12.0, c.b);
                 if m != clamp_interval(interval) {
                     out.push(Action::Interval(m));
                 }
             });
-            ui.label(RichText::new("Each check asks the site once per picked game.").size(11.0).color(MUTED));
+            text(ui, "Each check asks the site once per picked game.", 12.0, c.fg3);
 
             ui.add_space(6.0);
-            ui.label(RichText::new("Site key (optional)").size(12.0).strong());
-            ui.label(RichText::new("Without a key the site answers 15 requests per 12 minutes from your connection, and none through a VPN. A free key raises that to 50 and works from anywhere.").size(12.0).color(MUTED));
+            caps(ui, "Site key (optional)", 11.0, c.fg2);
+            text(ui, "Without a key the site answers 15 requests per 12 minutes from your connection, and none through a VPN. A free key raises that to 50 and works from anywhere.", 13.0, c.fg3);
             if let Some(k) = self.created.clone() {
-                banner(ui, GREEN, |ui| {
-                    ui.label(RichText::new("Your new key, shown in full only now:").size(12.0).strong());
-                    ui.add(egui::Label::new(RichText::new(&k).monospace().size(12.0)).wrap());
-                    ui.label(RichText::new("Port Tracker saved it already. Copy it if you want to use it somewhere else too, and keep it private.").size(11.0).color(MUTED));
+                banner(ui, good(), |ui| {
+                    text(ui, "Your new key, shown in full only now:", 14.0, c.fg);
+                    ui.add(egui::Label::new(egui::RichText::new(&k).font(mono(12.0)).color(c.b)).wrap());
+                    text(ui, "Port Tracker saved it already. Copy it if you want to use it somewhere else too, and keep it private.", 12.0, c.fg3);
                     ui.horizontal(|ui| {
-                        if ui.button("Copy").clicked() {
+                        if pill(ui, "Copy", Pill::Primary, 30.0).clicked() {
                             ui.ctx().copy_text(k.clone());
                         }
-                        if ui.button("Hide").clicked() {
+                        if pill(ui, "Hide", Pill::Ghost, 30.0).clicked() {
                             out.push(Action::HideKey);
                         }
                     });
                 });
             } else if !key.is_empty() {
                 ui.horizontal_wrapped(|ui| {
-                    dot(ui, if sh.key_bad { RED } else { GREEN });
-                    ui.label(RichText::new(format!("Key {}", ports::mask(key))).size(12.0).monospace());
+                    dot(ui, if sh.key_bad { bad() } else { good() });
+                    monoline(ui, &format!("Key {}", ports::mask(key)), 12.0, c.fg);
                     if let Some(Ok(i)) = &sh.key_info {
                         if let (Some(r), Some(l)) = (i.remaining, i.limit) {
-                            ui.label(RichText::new(format!("{r} of {l} requests left")).size(12.0).color(MUTED));
+                            text(ui, &format!("{r} of {l} requests left"), 13.0, c.fg3);
                         }
                     }
-                    if ui.small_button("Remove key").on_hover_text("Forget the key on this PC").clicked() {
+                    if pill(ui, "Remove key", Pill::Ghost, 28.0).on_hover_text("Forget the key on this PC").clicked() {
                         out.push(Action::RemoveKey);
                     }
                 });
                 if let Some(Err(e)) = &sh.key_info {
-                    ui.add(egui::Label::new(RichText::new(e).size(11.0).color(RED)).wrap());
+                    text(ui, e, 13.0, bad());
                 }
             } else {
                 ui.horizontal_wrapped(|ui| {
                     let working = sh.key_make == KeyMake::Working;
-                    if ui.add_enabled(!working, egui::Button::new("Get a free key")).on_hover_text("Asks vi.hails.app for a free key and saves it here").clicked() {
+                    if pill_ex(ui, "Get a free key", Pill::Outline, 30.0, !working, None).on_hover_text("Asks vi.hails.app for a free key and saves it here").clicked() {
                         out.push(Action::MakeKey);
                     }
                     if working {
-                        ui.add(egui::Spinner::new().size(12.0).color(BLUE));
-                        ui.label(RichText::new("Asking the site...").size(12.0).color(MUTED));
+                        ui.add(egui::Spinner::new().size(12.0).color(c.b));
+                        monoline(ui, "Asking the site...", 11.0, c.fg3);
                     }
                 });
                 if let KeyMake::Failed(e) = &sh.key_make {
-                    ui.add(egui::Label::new(RichText::new(e).size(12.0).color(RED)).wrap());
+                    text(ui, e, 13.0, bad());
                 }
             }
-            ui.horizontal_wrapped(|ui| {
-                let w = (ui.available_width() - 90.0).max(120.0);
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 100.0).max(80.0);
                 let hint = if key.is_empty() { "or paste a key (pt_...)" } else { "paste another key" };
-                ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text(hint).desired_width(w));
+                field(ui, &mut self.key_input, hint, true, w);
                 let k = self.key_input.trim().to_owned();
-                if ui.add_enabled(!k.is_empty(), egui::Button::new("Save key")).clicked() {
+                if pill_ex(ui, "Save key", Pill::Primary, 34.0, !k.is_empty(), Some(92.0)).clicked() {
                     out.push(Action::SaveKey(k));
                     self.key_input.clear();
                 }
@@ -197,7 +209,8 @@ impl PortsUi {
     }
 }
 
-pub fn new_ports(ui: &mut egui::Ui, sh: &Shared, games: &[Game], followed: &HashSet<String>, interval: u32) -> Vec<Action> {
+pub fn new_ports(ui: &mut egui::Ui, sh: &Shared, games: &[Game], followed: &HashSet<String>, interval: u32, since: f64) -> Vec<Action> {
+    let c = p();
     let mut out = Vec::new();
     let head = if games.is_empty() {
         "No game watched. Watch games in Settings to hear about their new ports.".to_owned()
@@ -205,52 +218,68 @@ pub fn new_ports(ui: &mut egui::Ui, sh: &Shared, games: &[Game], followed: &Hash
         let names: Vec<&str> = games.iter().map(|g| g.name.as_str()).collect();
         format!("Watching {} for new ports, every {}.", names.join(", "), every(clamp_interval(interval)))
     };
-    ui.add(egui::Label::new(RichText::new(head).size(12.0).color(MUTED)).wrap());
+    ui.add_space(4.0);
+    text(ui, &head, 14.0, c.fg2);
     if let Some(t) = sh.last_check {
-        ui.label(RichText::new(format!("Last check {}", clock(t.with_timezone(&Local)))).size(11.0).color(MUTED));
+        monoline(ui, &format!("Last check {}", clock(t.with_timezone(&Local))), 10.0, c.fg3);
     }
     if let Some(n) = &sh.note {
-        ui.add(egui::Label::new(RichText::new(n).size(12.0).color(AMBER)).wrap());
+        text(ui, n, 13.0, warn());
     }
     for g in games {
         if let Some(e) = sh.errors.get(&g.id) {
-            ui.add(egui::Label::new(RichText::new(format!("{}: {e}", g.name)).size(12.0).color(RED)).wrap());
+            text(ui, &format!("{}: {e}", g.name), 13.0, bad());
         }
     }
     if sh.store.items.is_empty() {
-        ui.add_space(4.0);
-        ui.label(RichText::new("No new ports yet. Ports the site finds from now on show up here.").color(MUTED));
+        ui.add_space(18.0);
+        ui.vertical_centered(|ui| {
+            stamp(ui, "待機中", c.b, 22.0, "new-ports");
+            ui.add_space(8.0);
+            caps(ui, "No new ports yet", 14.0, c.fg);
+            text(ui, "Ports the site finds from now on show up here.", 15.0, c.fg2);
+        });
         return out;
     }
     let mut items: Vec<&NewPort> = sh.store.items.iter().collect();
     items.sort_by_key(|p| std::cmp::Reverse(p.at));
-    for p in items {
-        ui.add_space(2.0);
-        egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+    for (i, it) in items.into_iter().enumerate() {
+        let k = crate::app::row_in(ui.ctx(), since, i);
+        let r = egui::Frame::new().outer_margin(egui::Margin { left: (14.0 * (1.0 - k)) as i8, ..Default::default() }).inner_margin(egui::Margin::symmetric(2, 8)).show(ui, |ui| {
+            ui.multiply_opacity(k);
             ui.set_width(ui.available_width());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if ui.small_button("Dismiss").on_hover_text("Take it off this list").clicked() {
-                    out.push(Action::Dismiss(p.repo.clone()));
-                }
-                if followed.contains(&p.repo.to_lowercase()) {
-                    badge(ui, "followed", GREEN);
-                } else if ui.small_button("Follow").on_hover_text("Add it to your repositories and download a copy").clicked() {
-                    out.push(Action::Follow(p.repo.clone()));
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                    ui.hyperlink_to(RichText::new(&p.repo).size(13.0).strong(), &p.url).on_hover_text(&p.url);
+            ui.horizontal(|ui| {
+                let followed_now = followed.contains(&it.repo.to_lowercase());
+                let right = if followed_now { 150.0 } else { 160.0 };
+                ui.allocate_ui_with_layout(Vec2::new((ui.available_width() - right).max(50.0), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let resp = line(ui, &it.repo, &it.repo, body(16.0), c.b, 0.0).interact(egui::Sense::click()).on_hover_text(&it.url).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&it.url));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill(ui, "Dismiss", Pill::Ghost, 28.0).on_hover_text("Take it off this list").clicked() {
+                        out.push(Action::Dismiss(it.repo.clone()));
+                    }
+                    if followed_now {
+                        badge(ui, "followed", good());
+                    } else if pill(ui, "Follow", Pill::Primary, 28.0).on_hover_text("Add it to your repositories and download a copy").clicked() {
+                        out.push(Action::Follow(it.repo.clone()));
+                    }
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                badge(ui, &p.game_name, BLUE);
-                if let Some(at) = p.at {
-                    ui.label(RichText::new(format!("found {}", ago(at.with_timezone(&Local)))).size(11.0).color(MUTED));
+                badge(ui, &it.game_name, info());
+                if let Some(at) = it.at {
+                    monoline(ui, &format!("found {}", ago(at.with_timezone(&Local))), 10.0, c.fg3);
                 }
             });
-            if !p.description.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&p.description).size(12.0).color(MUTED)).wrap());
+            if !it.description.is_empty() {
+                clamp(ui, &it.description, body(14.0), c.fg2, 2);
             }
         });
+        let rect = r.response.rect;
+        ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, c.line));
     }
     out
 }
@@ -277,6 +306,7 @@ pub mod kit {
     impl Kit {
         pub fn new() -> Kit {
             let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
             crate::ui::style(&ctx);
             ctx.enable_accesskit();
             Kit { ctx, time: 0.0, nodes: Vec::new(), copied: Vec::new() }
@@ -541,7 +571,7 @@ mod tests {
         sh.store.items = vec![item("carol/racer-recomp", &games[0]), item("frank/vi-port", &games[1]), item("Alice/Racer-PC", &games[0])];
         let followed: HashSet<String> = ["alice/racer-pc".to_owned()].into();
         let mut acts = Vec::new();
-        let mut draw = |ui: &mut egui::Ui| acts.extend(new_ports(ui, &sh, &games, &followed, 30));
+        let mut draw = |ui: &mut egui::Ui| acts.extend(new_ports(ui, &sh, &games, &followed, 30, 0.0));
         k.frame(vec![], &mut draw);
         assert_eq!(k.count("Follow"), 2, "an already followed port has no Follow button");
         assert_eq!(k.count("Dismiss"), 3);
@@ -560,7 +590,7 @@ mod tests {
         let sh = Shared::default();
         let followed = HashSet::new();
         let mut draw = |ui: &mut egui::Ui| {
-            new_ports(ui, &sh, &[], &followed, 30);
+            new_ports(ui, &sh, &[], &followed, 30, 0.0);
         };
         k.frame(vec![], &mut draw);
         assert!(k.all_text().contains("No game watched"));
