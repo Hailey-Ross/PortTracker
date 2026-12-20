@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -97,6 +98,8 @@ pub struct App {
     open_events: HashSet<(i64, String)>,
     passes_seen: usize,
     shell: Rect,
+    ticker: ((i64, usize, usize), Rc<[String]>),
+    last: Rc<HashMap<String, DateTime<Local>>>,
 }
 
 fn ports_config(s: &Settings) -> ports::Config {
@@ -160,6 +163,9 @@ impl App {
         theme::set_pal(fade.at(0.0));
         style(&cc.egui_ctx);
         let hwnd = window_handle(cc);
+        if hwnd != 0 {
+            let _ = std::fs::write(dir.join(crate::WINDOW_FILE), format!("{hwnd} {}", std::process::id()));
+        }
         let tray = make_tray(hwnd, dir.clone());
         let ports = Ports::start(dir.clone(), ports_config(&settings));
         let mut a = App {
@@ -211,6 +217,8 @@ impl App {
             open_events: HashSet::new(),
             passes_seen: 0,
             shell: Rect::NOTHING,
+            ticker: ((0, 0, 0), Rc::from(Vec::new())),
+            last: Rc::default(),
         };
         a.reload();
         a.passes_seen = a.passes.len();
@@ -273,6 +281,9 @@ impl App {
         }
         if log || passes {
             self.feed = build_feed(&self.events, &self.passes);
+        }
+        if log || repos {
+            self.last = self.last_activity();
         }
     }
 
@@ -381,14 +392,14 @@ impl App {
         self.check_asked.is_some_and(|a| (now - a).num_minutes() < 10 && !self.passes.last().is_some_and(|p| p.ended.with_timezone(&Local) >= a))
     }
 
-    fn last_activity(&self) -> HashMap<String, DateTime<Local>> {
+    fn last_activity(&self) -> Rc<HashMap<String, DateTime<Local>>> {
         let mut last: HashMap<String, DateTime<Local>> = HashMap::new();
         for e in &self.events {
             if matches!(e.kind, Kind::Commits | Kind::Clone) {
                 last.entry(e.repo.to_lowercase()).or_insert(e.at);
             }
         }
-        last
+        Rc::new(last)
     }
 
     fn set_tab(&mut self, ctx: &egui::Context, t: Tab) {
@@ -444,6 +455,25 @@ fn tab_bar(ui: &mut egui::Ui, tab: &mut Tab, repos: usize, new_ports: Option<usi
         ui.add_space(6.0);
         field(ui, search, "filter", false, ui.available_width());
     }
+}
+
+fn title_drag(ui: &mut egui::Ui) {
+    let drag = ui.interact(ui.max_rect().expand2(Vec2::new(0.0, 12.0)), ui.id().with("drag"), Sense::click_and_drag());
+    if drag.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if drag.double_clicked() {
+        let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+    }
+}
+
+fn to_next_second(subsec_ms: u32) -> u64 {
+    1000 - u64::from(subsec_ms.min(999)) + 40
+}
+
+fn motion_wanted(shown: bool, reduce_motion: bool) -> bool {
+    shown && !reduce_motion
 }
 
 fn since_at(now: f64, t0: f64, secs: f32) -> f32 {
@@ -563,7 +593,7 @@ fn status_text(st: Option<&Status>, running: bool, sup: &SupState, now: DateTime
 
 fn hero_state(st: Option<&Status>, running: bool, sup: &SupState, now: DateTime<Local>, busy: bool, last: Option<&Pass>) -> Hero {
     let (title_text, color, _) = status_text(st, running, sup, now);
-    let mut h = Hero { label: "Next pass".into(), big: "--:--".into(), jp: "待機中", verdict: title_text.clone(), verdict_color: color, busy, blips: Vec::new(), ticker: Vec::new(), count: 0 };
+    let mut h = Hero { label: "Next pass".into(), big: "--:--".into(), jp: "待機中", verdict: title_text.clone(), verdict_color: color, busy, blips: Vec::new(), ticker: Vec::new().into(), count: 0 };
     if !running {
         h.label = "Watcher".into();
         h.big = "OFF".into();
@@ -617,7 +647,7 @@ impl eframe::App for App {
         let shown = theme::window_shown(self.hwnd);
         if self.last_read.elapsed() >= Duration::from_secs(1) {
             self.reload();
-            theme::set_motion(shown && !self.settings.reduce_motion && theme::os_animations_on());
+            theme::set_motion(motion_wanted(shown, self.settings.reduce_motion));
         }
         let now_t = now(ctx);
         self.fade.go(&self.settings.scheme, now_t);
@@ -727,7 +757,7 @@ impl eframe::App for App {
         } else if fast || self.fade.running(now_t) || self.toast.is_some() {
             80
         } else {
-            1000
+            to_next_second(Local::now().timestamp_subsec_millis())
         };
         ctx.request_repaint_after(Duration::from_millis(wait));
     }
@@ -744,10 +774,7 @@ impl App {
         } else {
             ("追跡", "Port Tracker", format!("{} followed · 色調 {}", self.repos.len(), scheme.name))
         };
-        let drag = ui.interact(ui.max_rect().expand2(Vec2::new(0.0, 12.0)), ui.id().with("drag"), Sense::click_and_drag());
-        if drag.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
+        title_drag(ui);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_space(4.0);
@@ -969,22 +996,44 @@ impl App {
         }
 
         let mut h = hero_state(st, running, sup, now, busy, self.passes.last());
-        let last = self.last_activity();
+        let screen = theme::main_screen_index(&self.settings.main_screen);
+        let last = self.last.clone();
         h.count = self.repos.len();
         for r in &self.repos {
-            let (col, state) = if r.dmca.is_some() {
-                (warn(), "DMCA".to_owned())
+            let col = if r.dmca.is_some() {
+                warn()
             } else if r.gone.is_some() {
-                (muted(), "gone".to_owned())
+                muted()
             } else if r.paused {
-                (info(), "paused".to_owned())
+                info()
             } else {
-                (good(), last.get(&r.id()).map(|t| ago(*t)).unwrap_or_else(|| "quiet".into()))
+                good()
             };
             h.blips.push(col);
-            h.ticker.push(format!("{} · {state}", r.key));
         }
-        let screen = theme::main_screen_index(&self.settings.main_screen);
+        if screen == 1 {
+            let stamp = (now.timestamp(), self.repos.len(), Rc::as_ptr(&last) as usize);
+            if self.ticker.0 != stamp {
+                let items: Vec<String> = self
+                    .repos
+                    .iter()
+                    .map(|r| {
+                        let state = if r.dmca.is_some() {
+                            "DMCA".to_owned()
+                        } else if r.gone.is_some() {
+                            "gone".to_owned()
+                        } else if r.paused {
+                            "paused".to_owned()
+                        } else {
+                            last.get(&r.id()).map(|t| ago(*t)).unwrap_or_else(|| "quiet".into())
+                        };
+                        format!("{} · {state}", r.key).to_uppercase()
+                    })
+                    .collect();
+                self.ticker = (stamp, items.into());
+            }
+            h.ticker = self.ticker.1.clone();
+        }
         let fade = since(&ctx, self.hero_since, 0.35);
         ui.scope(|ui| {
             ui.multiply_opacity(fade);
@@ -1344,7 +1393,7 @@ impl App {
             if toggle(ui, &mut calm, "Reduce motion").on_hover_text("Stops the sweeping radar, the scan lines, the breathing orb and the blinking lights").changed() {
                 self.settings.reduce_motion = calm;
                 self.save_settings();
-                theme::set_motion(!calm && theme::os_animations_on());
+                theme::set_motion(motion_wanted(true, calm));
             }
             ui.add_space(4.0);
             caps(ui, "Closing the window", 11.0, c.fg2);
@@ -1420,83 +1469,86 @@ impl App {
                 });
                 day = d;
             }
-            let k = row_in(&ctx, self.list_since, i);
             let key = (e.at.timestamp(), e.repo.clone());
-            let open = self.open_events.contains(&key);
-            let expandable = e.kind == Kind::Commits && !e.lines.is_empty();
-            let newest = i == 0;
-            let r = egui::Frame::new().outer_margin(Margin { left: (14.0 * (1.0 - k)) as i8, ..Default::default() }).inner_margin(Margin::symmetric(0, 7)).show(ui, |ui| {
-                ui.multiply_opacity(k);
-                ui.set_width(ui.available_width());
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (mr, _) = ui.allocate_exact_size(Vec2::new(12.0, 18.0), Sense::hover());
-                    if newest {
-                        glow(ui.painter(), mr.center(), 8.0, c.a.gamma_multiply(0.4));
-                        diamond(ui.painter(), mr.center(), 4.5, c.a);
-                    } else {
-                        diamond(ui.painter(), mr.center(), 2.5, kind_color(e.kind).gamma_multiply(0.8));
-                    }
-                    ui.allocate_ui_with_layout(Vec2::new(62.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.set_min_width(62.0);
-                        monoline(ui, &time12(e.at), 12.0, if newest { c.a } else { c.fg3 });
-                    });
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.horizontal(|ui| {
-                            let mut tags = Vec::new();
-                            if e.kind == Kind::Commits {
-                                tags.push((format!("{} new", e.commits), info()));
-                                if let Some(m) = e.marked.filter(|m| *m > 0) {
-                                    tags.push((format!("{m} watched"), good()));
-                                }
-                            }
-                            let tw: f32 = tags.iter().map(|t| t.0.len() as f32 * 6.5 + 22.0).sum();
-                            ui.allocate_ui_with_layout(Vec2::new((ui.available_width() - tw).max(40.0), 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                line(ui, &e.title, &e.title, body(16.0), c.fg, 0.0);
-                            });
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                for (t, col) in tags.iter().rev() {
-                                    badge(ui, t, *col);
-                                }
-                            });
-                        });
-                        let sub = if e.kind == Kind::Commits {
-                            let head = if e.detail.is_empty() { format!("{} commits", e.lines.len()) } else { e.detail.clone() };
-                            if expandable {
-                                format!("{head} · {}", if open { "hide" } else { "show" })
-                            } else {
-                                head
-                            }
-                        } else if e.detail.is_empty() {
-                            e.repo.clone()
+            let row_id = ui.id().with(("activity-row", &key, &e.title));
+            lazy_row(ui, row_id, |ui| {
+                let k = row_in(&ctx, self.list_since, i);
+                let open = self.open_events.contains(&key);
+                let expandable = e.kind == Kind::Commits && !e.lines.is_empty();
+                let newest = i == 0;
+                let r = egui::Frame::new().outer_margin(Margin { left: (14.0 * (1.0 - k)) as i8, ..Default::default() }).inner_margin(Margin::symmetric(0, 7)).show(ui, |ui| {
+                    ui.multiply_opacity(k);
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (mr, _) = ui.allocate_exact_size(Vec2::new(12.0, 18.0), Sense::hover());
+                        if newest {
+                            glow(ui.painter(), mr.center(), 8.0, c.a.gamma_multiply(0.4));
+                            diamond(ui.painter(), mr.center(), 4.5, c.a);
                         } else {
-                            e.detail.clone()
-                        };
-                        if !sub.is_empty() {
-                            line(ui, &sub, &sub, mono(11.0), c.fg3, 0.3);
+                            diamond(ui.painter(), mr.center(), 2.5, kind_color(e.kind).gamma_multiply(0.8));
                         }
-                        if open {
-                            ui.add_space(4.0);
-                            for l in &e.lines {
-                                let (sha, msg) = l.split_once(' ').unwrap_or((l, ""));
-                                let mut job = egui::text::LayoutJob::default();
-                                job.append(sha, 0.0, egui::TextFormat { font_id: mono(11.0), color: c.a2, ..Default::default() });
-                                job.append(msg, 6.0, egui::TextFormat { font_id: body(14.0), color: c.fg2, ..Default::default() });
-                                ui.add(egui::Label::new(job).wrap());
+                        ui.allocate_ui_with_layout(Vec2::new(62.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_min_width(62.0);
+                            monoline(ui, &time12(e.at), 12.0, if newest { c.a } else { c.fg3 });
+                        });
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.horizontal(|ui| {
+                                let mut tags = Vec::new();
+                                if e.kind == Kind::Commits {
+                                    tags.push((format!("{} new", e.commits), info()));
+                                    if let Some(m) = e.marked.filter(|m| *m > 0) {
+                                        tags.push((format!("{m} watched"), good()));
+                                    }
+                                }
+                                let tw: f32 = tags.iter().map(|t| t.0.len() as f32 * 6.5 + 22.0).sum();
+                                ui.allocate_ui_with_layout(Vec2::new((ui.available_width() - tw).max(40.0), 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    line(ui, &e.title, &e.title, body(16.0), c.fg, 0.0);
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    for (t, col) in tags.iter().rev() {
+                                        badge(ui, t, *col);
+                                    }
+                                });
+                            });
+                            let sub = if e.kind == Kind::Commits {
+                                let head = if e.detail.is_empty() { format!("{} commits", e.lines.len()) } else { e.detail.clone() };
+                                if expandable {
+                                    format!("{head} · {}", if open { "hide" } else { "show" })
+                                } else {
+                                    head
+                                }
+                            } else if e.detail.is_empty() {
+                                e.repo.clone()
+                            } else {
+                                e.detail.clone()
+                            };
+                            if !sub.is_empty() {
+                                line(ui, &sub, &sub, mono(11.0), c.fg3, 0.3);
                             }
-                        }
+                            if open {
+                                ui.add_space(4.0);
+                                for l in &e.lines {
+                                    let (sha, msg) = l.split_once(' ').unwrap_or((l, ""));
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(sha, 0.0, egui::TextFormat { font_id: mono(11.0), color: c.a2, ..Default::default() });
+                                    job.append(msg, 6.0, egui::TextFormat { font_id: body(14.0), color: c.fg2, ..Default::default() });
+                                    ui.add(egui::Label::new(job).wrap());
+                                }
+                            }
+                        });
                     });
                 });
-            });
-            let rect = r.response.rect;
-            ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, c.line));
-            if expandable {
-                let resp = r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                if resp.clicked() {
-                    toggle_key = Some(key);
+                let rect = r.response.rect;
+                ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, c.line));
+                if expandable {
+                    let resp = r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        toggle_key = Some(key.clone());
+                    }
                 }
-            }
+            });
         }
         if let Some(k) = toggle_key {
             if !self.open_events.remove(&k) {
@@ -1516,7 +1568,7 @@ impl App {
     fn repo_list(&mut self, ui: &mut egui::Ui) {
         let c = p();
         let ctx = ui.ctx().clone();
-        let last = self.last_activity();
+        let last = self.last.clone();
         let q = self.search.trim().to_lowercase();
         let mut rows: Vec<Repo> = self.repos.iter().filter(|r| q.is_empty() || r.id().contains(&q)).cloned().collect();
         let epoch = Local.timestamp_opt(0, 0).unwrap();
@@ -1539,90 +1591,93 @@ impl App {
             } else {
                 (good(), None)
             };
-            let k = row_in(&ctx, self.list_since, i);
-            let frame = egui::Frame::new()
-                .outer_margin(Margin { left: (14.0 * (1.0 - k)) as i8, top: if open { 4 } else { 0 }, bottom: if open { 4 } else { 0 }, right: 0 })
-                .fill(if open { c.panel.gamma_multiply(0.8) } else { Color32::TRANSPARENT })
-                .stroke(if open { Stroke::new(1.0_f32, c.a.gamma_multiply(0.45)) } else { Stroke::NONE })
-                .corner_radius(CornerRadius::same(18))
-                .inner_margin(if open { Margin::symmetric(12, 10) } else { Margin::symmetric(2, 9) })
-                .show(ui, |ui| {
-                    ui.multiply_opacity(k);
-                    ui.set_width(ui.available_width());
-                    let head = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(t) = tag {
-                            badge(ui, t, color);
-                        }
-                        let when = match last.get(&id) {
-                            Some(t) => ago(*t),
-                            None => "quiet".to_owned(),
-                        };
-                        ui.allocate_ui_with_layout(Vec2::new(70.0, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            monoline(ui, &when, 10.0, c.fg3);
-                        });
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            dot(ui, color);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.0;
-                                line(ui, &r.key, &r.key, body(16.0), c.fg, 0.0);
-                                let sha = self.heads.get(&id).map(|h| format!(" · {}", &h[..h.len().min(7)])).unwrap_or_default();
-                                let sub = format!("{}{sha}", r.clone);
-                                line(ui, &sub, &sub, mono(11.0), c.fg3, 0.2);
+            let row_id = ui.id().with(("repo-row", &id, open));
+            lazy_row(ui, row_id, |ui| {
+                let k = row_in(&ctx, self.list_since, i);
+                let frame = egui::Frame::new()
+                    .outer_margin(Margin { left: (14.0 * (1.0 - k)) as i8, top: if open { 4 } else { 0 }, bottom: if open { 4 } else { 0 }, right: 0 })
+                    .fill(if open { c.panel.gamma_multiply(0.8) } else { Color32::TRANSPARENT })
+                    .stroke(if open { Stroke::new(1.0_f32, c.a.gamma_multiply(0.45)) } else { Stroke::NONE })
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(if open { Margin::symmetric(12, 10) } else { Margin::symmetric(2, 9) })
+                    .show(ui, |ui| {
+                        ui.multiply_opacity(k);
+                        ui.set_width(ui.available_width());
+                        let head = ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(t) = tag {
+                                badge(ui, t, color);
+                            }
+                            let when = match last.get(&id) {
+                                Some(t) => ago(*t),
+                                None => "quiet".to_owned(),
+                            };
+                            ui.allocate_ui_with_layout(Vec2::new(70.0, 20.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                monoline(ui, &when, 10.0, c.fg3);
+                            });
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                dot(ui, color);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    line(ui, &r.key, &r.key, body(16.0), c.fg, 0.0);
+                                    let sha = self.heads.get(&id).map(|h| format!(" · {}", &h[..h.len().min(7)])).unwrap_or_default();
+                                    let sub = format!("{}{sha}", r.clone);
+                                    line(ui, &sub, &sub, mono(11.0), c.fg3, 0.2);
+                                });
                             });
                         });
+                        if open {
+                            self.editor(ui, &r);
+                        }
+                        head.response
                     });
+                if !open {
+                    let rect = frame.response.rect;
+                    ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, c.line));
+                }
+                let resp = frame.inner.interact(Sense::click()).on_hover_text(r.hover()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &r.key));
+                if resp.clicked() {
                     if open {
-                        self.editor(ui, &r);
+                        self.expanded = None;
+                    } else {
+                        self.open_editor(&r);
                     }
-                    head.response
+                }
+                resp.context_menu(|ui| {
+                    if let Some(u) = link_buttons(ui, &r, false) {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&u));
+                        ui.close_menu();
+                    }
+                    if find_host_item(ui, &r) {
+                        self.request("find-host", &r.key, json!({}), format!("Find the real host of {}", r.key));
+                        ui.close_menu();
+                    }
+                    if ui.button("Open the folder").clicked() {
+                        system::open_folder(&r.clone);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    let pause = if r.paused { "Resume" } else { "Pause" };
+                    if ui.button(pause).clicked() {
+                        let op = if r.paused { "resume" } else { "pause" };
+                        self.request(op, &r.key, json!({}), format!("{pause} {}", r.key));
+                        ui.close_menu();
+                    }
+                    if ui.button("Change branch...").clicked() {
+                        self.open_editor(&r);
+                        ui.close_menu();
+                    }
+                    if ui.button("Watched paths...").clicked() {
+                        self.open_editor(&r);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Stop following...").clicked() {
+                        self.open_editor(&r);
+                        self.confirm_remove = true;
+                        ui.close_menu();
+                    }
                 });
-            if !open {
-                let rect = frame.response.rect;
-                ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0_f32, c.line));
-            }
-            let resp = frame.inner.interact(Sense::click()).on_hover_text(r.hover()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &r.key));
-            if resp.clicked() {
-                if open {
-                    self.expanded = None;
-                } else {
-                    self.open_editor(&r);
-                }
-            }
-            resp.context_menu(|ui| {
-                if let Some(u) = link_buttons(ui, &r, false) {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(&u));
-                    ui.close_menu();
-                }
-                if find_host_item(ui, &r) {
-                    self.request("find-host", &r.key, json!({}), format!("Find the real host of {}", r.key));
-                    ui.close_menu();
-                }
-                if ui.button("Open the folder").clicked() {
-                    system::open_folder(&r.clone);
-                    ui.close_menu();
-                }
-                ui.separator();
-                let pause = if r.paused { "Resume" } else { "Pause" };
-                if ui.button(pause).clicked() {
-                    let op = if r.paused { "resume" } else { "pause" };
-                    self.request(op, &r.key, json!({}), format!("{pause} {}", r.key));
-                    ui.close_menu();
-                }
-                if ui.button("Change branch...").clicked() {
-                    self.open_editor(&r);
-                    ui.close_menu();
-                }
-                if ui.button("Watched paths...").clicked() {
-                    self.open_editor(&r);
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button("Stop following...").clicked() {
-                    self.open_editor(&r);
-                    self.confirm_remove = true;
-                    ui.close_menu();
-                }
             });
         }
     }
@@ -1745,6 +1800,27 @@ mod tests {
     use crate::ports_ui::kit::Kit;
 
     #[test]
+    fn motion_follows_only_the_reduce_motion_toggle_and_the_window_being_shown() {
+        assert!(motion_wanted(true, false));
+        assert!(!motion_wanted(true, true));
+        assert!(!motion_wanted(false, false));
+        assert!(!motion_wanted(false, true));
+        let theme_src = include_str!("theme.rs");
+        assert!(!theme_src.contains(&["SPI_GET", "CLIENTAREAANIMATION"].concat()), "the Windows animation setting is not read");
+    }
+
+    #[test]
+    fn a_still_screen_wakes_just_after_each_new_second() {
+        for ms in [0u32, 1, 500, 984, 999] {
+            let wait = to_next_second(ms);
+            let lands = (ms as u64 + wait) % 1000;
+            assert!(wait <= 1040 && (20..60).contains(&lands), "{ms} ms waits {wait} ms and lands {lands} ms into the next second");
+            let early = (ms as u64 + wait - 17) % 1000;
+            assert!(early < 500, "a wake one frame early still lands in the new second, not {early} ms before it ends");
+        }
+    }
+
+    #[test]
     fn new_ports_tab_shows_only_when_on_and_opens() {
         let mut k = Kit::new();
         let mut tab = Tab::Activity;
@@ -1760,6 +1836,39 @@ mod tests {
         assert!(tab == Tab::Repos);
         k.click("Activity", 0, &mut |ui| tab_bar(ui, &mut tab, 4, shown, &mut search));
         assert!(tab == Tab::Activity);
+    }
+
+    #[test]
+    fn a_double_click_on_the_title_area_maximizes_and_restores() {
+        let ctx = egui::Context::default();
+        let t = std::cell::Cell::new(0.0);
+        let run = |events: Vec<egui::Event>, maximized: bool| {
+            t.set(t.get() + 0.05);
+            let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(456.0, 740.0))), time: Some(t.get()), events, ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().maximized = Some(maximized);
+            let out = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("head").show(ctx, |ui| {
+                    ui.set_min_height(40.0);
+                    title_drag(ui);
+                });
+            });
+            out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
+        };
+        let at = Pos2::new(200.0, 20.0);
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let double = |maximized: bool| {
+            let mut cmds = run(vec![egui::Event::PointerMoved(at)], maximized);
+            for pressed in [true, false, true, false] {
+                cmds.extend(run(vec![press(pressed)], maximized));
+            }
+            cmds
+        };
+        let cmds = double(false);
+        assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Maximized(true))), "{cmds:?}");
+        assert!(!cmds.iter().any(|c| matches!(c, egui::ViewportCommand::StartDrag)), "a click without moving does not drag");
+        t.set(t.get() + 1.0);
+        let cmds = double(true);
+        assert!(cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Maximized(false))), "{cmds:?}");
     }
 
     fn sup_running() -> SupState {
@@ -1812,7 +1921,7 @@ mod tests {
                     verdict_color: good(),
                     busy: false,
                     blips: vec![good(); 7],
-                    ticker: vec!["someone/a-port-with-a-long-name · 3 min ago".into(); 4],
+                    ticker: vec!["SOMEONE/A-PORT-WITH-A-LONG-NAME · 3 MIN AGO".to_owned(); 4].into(),
                     count: 7,
                 };
                 let mut used = Rect::NOTHING;

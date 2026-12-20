@@ -12,7 +12,7 @@ pub struct Hero {
     pub verdict_color: Color32,
     pub busy: bool,
     pub blips: Vec<Color32>,
-    pub ticker: Vec<String>,
+    pub ticker: std::rc::Rc<[String]>,
     pub count: usize,
 }
 
@@ -164,7 +164,7 @@ fn ticker(ui: &mut egui::Ui, rect: Rect, items: &[String]) {
         painter.galley(Pos2::new(rect.left(), rect.top()), g, c.fg3);
         return;
     }
-    let gals: Vec<_> = items.iter().map(|s| ui.fonts(|f| f.layout_no_wrap(s.to_uppercase(), mono(11.0), c.fg2))).collect();
+    let gals: Vec<_> = ui.fonts(|f| items.iter().map(|s| f.layout_no_wrap(s.clone(), mono(11.0), c.fg2)).collect());
     let gap = 26.0;
     let total: f32 = gals.iter().map(|g| g.size().x + gap).sum();
     let speed = (total / 22.0).max(12.0);

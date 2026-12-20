@@ -585,6 +585,31 @@ mod tests {
     }
 
     #[test]
+    fn a_long_description_shows_in_full_on_hover() {
+        let mut k = Kit::new();
+        let mut sh = Shared::default();
+        let games = vec![racer()];
+        let mut it = item("carol/racer-recomp", &games[0]);
+        it.description = format!("Begins here. {} Ends right here.", "Much more about the port and how it runs. ".repeat(12));
+        sh.store.items = vec![it];
+        let followed = HashSet::new();
+        let mut draw = |ui: &mut egui::Ui| {
+            new_ports(ui, &sh, &games, &followed, 30, 0.0);
+        };
+        k.frame(vec![], &mut draw);
+        k.frame(vec![], &mut draw);
+        let shown = |k: &Kit| k.nodes.iter().filter(|n| n.value.starts_with("Begins here.")).count();
+        assert_eq!(shown(&k), 1, "no tooltip before hovering");
+        let row = k.nodes.iter().find(|n| n.value.starts_with("Begins here.")).expect("description shown").rect;
+        assert!(row.height() < 60.0, "the row shows two lines only, got {row:?}");
+        k.frame(vec![egui::Event::PointerMoved(row.center())], &mut draw);
+        for _ in 0..30 {
+            k.frame(vec![], &mut draw);
+        }
+        assert!(shown(&k) > 1, "hovering shows the whole description");
+    }
+
+    #[test]
     fn empty_list_explains_itself() {
         let mut k = Kit::new();
         let sh = Shared::default();

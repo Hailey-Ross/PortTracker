@@ -219,13 +219,6 @@ pub fn fonts() -> FontDefinitions {
     f
 }
 
-pub fn os_animations_on() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
-    let mut on: i32 = 1;
-    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut i32 as *mut _, 0) };
-    ok == 0 || on != 0
-}
-
 pub fn window_shown(hwnd: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
     if hwnd == 0 {

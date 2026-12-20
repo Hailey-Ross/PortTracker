@@ -187,8 +187,14 @@ pub fn text(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) -> Respons
 }
 
 pub fn clamp(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32, rows: usize) -> Response {
-    let job = layout(text, font, color, 0.0, ui.available_width(), rows);
-    ui.add(egui::Label::new(job).wrap())
+    let galley = ui.fonts(|f| f.layout_job(layout(text, font, color, 0.0, ui.available_width(), rows)));
+    let elided = galley.elided;
+    let resp = ui.add(egui::Label::new(galley));
+    if elided {
+        resp.on_hover_text(text)
+    } else {
+        resp
+    }
 }
 
 pub fn jp_label(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) -> Response {
@@ -351,6 +357,22 @@ pub fn half_disc(painter: &egui::Painter, c: Pos2, r: f32, start: f32, color: Co
         pts.push(c + Vec2::angled(start + PI * k as f32 / 24.0) * r);
     }
     painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+pub fn lazy_row(ui: &mut egui::Ui, key: Id, add: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width();
+    let top = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let reach = clip.height().max(200.0);
+    if let Some((w, h)) = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(key)) {
+        if (w - width).abs() < 0.5 && (top > clip.bottom() + reach || top + h < clip.top() - reach) {
+            ui.allocate_space(Vec2::new(width, h));
+            return;
+        }
+    }
+    add(ui);
+    let h = ui.cursor().top() - top - ui.spacing().item_spacing.y;
+    ui.ctx().data_mut(|d| d.insert_temp(key, (width, h.max(0.0))));
 }
 
 pub fn keep_focus_in_view(ui: &mut egui::Ui) {
@@ -844,6 +866,40 @@ mod tests {
             assert!(g.rows.len() >= 2, "{} rows", g.rows.len());
             assert!(!g.elided);
         });
+    }
+
+    #[test]
+    fn rows_far_outside_the_list_keep_their_space_without_being_drawn() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let run = |drawn: &mut Vec<usize>| {
+            let mut total = 0.0;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0))), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let out = egui::ScrollArea::vertical().show(ui, |ui| {
+                        for i in 0..300usize {
+                            lazy_row(ui, Id::new(("row", i)), |ui| {
+                                drawn.push(i);
+                                ui.label(format!("row {i}"));
+                                if i % 7 == 0 {
+                                    ui.label("a second line");
+                                }
+                            });
+                        }
+                    });
+                    total = out.content_size.y;
+                });
+            });
+            total
+        };
+        let mut first = Vec::new();
+        let full = run(&mut first);
+        assert_eq!(first.len(), 300, "the first frame lays out every row once to learn its height");
+        let mut later = Vec::new();
+        let again = run(&mut later);
+        assert!((full - again).abs() < 0.5, "the list keeps its height: {full} then {again}");
+        assert!(later.contains(&0) && later.len() < 100, "only rows near the view are laid out, got {}", later.len());
     }
 
     #[test]
